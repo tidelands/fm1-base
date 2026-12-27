@@ -175,11 +175,14 @@ void touch_poll(void)
 }
 /* the top row's presses wait for the probe: a key the scan sees down is held back until the probe has read it pressed
  * PR_READS times (its rise is its velocity: read too early, the note went out at the fallback, 100), or PR_WAIT ms
- * have passed (then as before). The probe reads the row every third frame, ~3.3 ms: ~10 ms at most */
+ * have passed (then as before). The probe reads the row every third frame, ~3.3 ms: ~10 ms at most. A key let go
+ * while still held back plays on its release, down for as long as it was held back (one call could fall between two
+ * audio blocks), at the velocity read so far */
 #define PR_READS 3u
 #define PR_WAIT 15u
 static uint32_t pr_seen, pr_out;         /* (keys the scan sees down; those let through) */
 static uint32_t pr_t[NKEYS];
+static uint32_t pr_tap, pr_up[NKEYS];    /* (keys let go while held back, playing now; when each goes up) */
 uint32_t touch_keys(void)
 {
     uint32_t k = plat_keys(), mask = 0, i, now = plat_ms();
@@ -192,6 +195,12 @@ uint32_t touch_keys(void)
             continue;
         }
         if (!(k & b)) {
+            if ((pr_seen & b) && !(pr_out & b)) {
+                pr_tap |= b;
+                pr_up[i] = now + (now - pr_t[i]);
+            } else if ((pr_tap & b) && (int32_t)(now - pr_up[i]) >= 0) {
+                pr_tap &= ~b;
+            }
             pr_seen &= ~b;
             pr_out &= ~b;
             continue;
@@ -199,13 +208,24 @@ uint32_t touch_keys(void)
         if (!(pr_seen & b)) {
             pr_seen |= b;
             pr_t[i] = now;
+            touch_v[i] = 0;              /* (no reading of this press yet: touch_vel's fallback, not the last press's) */
+            if (pr_tap & b) {            /* (pressed again while its tap plays: up for this call, then a new press) */
+                pr_tap &= ~b;
+                mask |= b;
+                continue;
+            }
+        }
+        if (!(pr_out & b)) {
+            uint8_t v = sense_probe_velocity(i);
+            if (v)
+                touch_v[i] = v;          /* (kept: the probe forgets it when the key opens) */
         }
         if (!(pr_out & b) && ((i < SN_NKEYS && sn_probe[i].down && sn_probe[i].n >= PR_READS) || now - pr_t[i] >= PR_WAIT))
             pr_out |= b;
         if (!(pr_out & b))
             mask |= b;                   /* (not yet: as up this frame) */
     }
-    return (k & ~mask) | touch_held | plat_remote_keys();   /* (remote keys: as pressed, no reading) */
+    return (k & ~mask) | pr_tap | touch_held | plat_remote_keys();   /* (remote keys: as pressed, no reading) */
 }
 uint8_t touch_vel(uint32_t key)
 {
