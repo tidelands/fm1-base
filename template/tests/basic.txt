@@ -76,7 +76,7 @@ out
 key 22 down 60
 key 22 up
 wait 60
-expect_out USB 90 57 3A
+expect_out USB 90 57 3E
 expect_out USB 80 57 00
 expect vel >50
 expect vel <70

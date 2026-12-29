@@ -5,10 +5,14 @@
  * APP_TOUCH. */
 #include "sense.c"
 
-/* the scale, tuned by playing (CTL-1, 2026-10-15): the analog keys' driven reading for 127 and for 1, the curve's
- * exponent x 100 at curve 0; the top row's probe 0 / 43, its exponent 2.40 */
-#define TOUCH_FIRM 530u
-#define TOUCH_LIGHT 896u
+/* the scale, from presses played soft, normal and hard on an FM-1 (2026-12-29, tests/touch_test.c): the analog keys'
+ * driven reading for 127, where it starts and the range it follows the playing in (sense.c sense_learn_firm), and for
+ * 1, just under the lightest press that still seats (light presses land at 860..1005); the curve's exponent x 100 at
+ * curve 0; the top row's first reading 0 / 43, its exponent 1.35 */
+#define TOUCH_FIRM 640u
+#define TOUCH_FIRM_LO 520u
+#define TOUCH_FIRM_HI 700u
+#define TOUCH_LIGHT 1010u
 #define TOUCH_CURVE 70.0f
 
 static uint8_t touch_live;
@@ -31,10 +35,12 @@ static void touch_config(void)
     sn_cfg.d_curve = (uint16_t)(TOUCH_CURVE * fm_exp2f((float)touch_c * 0.2f) + 0.5f);
     sn_cfg.d_ceil = TOUCH_LIGHT;
     sn_cfg.d_floor = TOUCH_FIRM;
+    sn_cfg.d_firm_lo = TOUCH_FIRM_LO;
+    sn_cfg.d_firm_hi = TOUCH_FIRM_HI;
     sn_cfg.d_at_range = 64;
     sn_cfg.t_lo = 0;                     /* the top row's probe: */
-    sn_cfg.t_hi = 43;                    /* firm presses pile up at 43..45 */
-    sn_cfg.t_curve = 240;
+    sn_cfg.t_hi = 43;                    /* the probe tops out at 43..45 */
+    sn_cfg.t_curve = 135;
     sn_cfg.learn = 0;
 }
 
@@ -174,11 +180,10 @@ void touch_poll(void)
     touch_update();
 }
 /* the top row's presses wait for the probe: a key the scan sees down is held back until the probe has read it pressed
- * PR_READS times (its rise is its velocity: read too early, the note went out at the fallback, 100), or PR_WAIT ms
- * have passed (then as before). The probe reads the row every third frame, ~3.3 ms: ~10 ms at most. A key let go
- * while still held back plays on its release, down for as long as it was held back (one call could fall between two
- * audio blocks), at the velocity read so far */
-#define PR_READS 3u
+ * once (that reading is its velocity: before it, the note went out at the fallback, 100), or PR_WAIT ms have passed
+ * (then at the fallback). The probe reads the row every third frame: ~3.3 ms at most. A key let go while still held
+ * back plays on its release, down for as long as it was held back (one call could fall between two audio blocks) */
+#define PR_READS 1u
 #define PR_WAIT 15u
 static uint32_t pr_seen, pr_out;         /* (keys the scan sees down; those let through) */
 static uint32_t pr_t[NKEYS];
@@ -231,7 +236,7 @@ uint8_t touch_vel(uint32_t key)
 {
     if (key >= NKEYS)
         return 0;
-    if (!sense_is_analog(key) && touch_live) {
+    if (!sense_is_analog(key) && touch_live && !(pr_out >> key & 1u)) {   /* (let through: its velocity is settled) */
         uint8_t v = sense_probe_velocity(key);
         if (v)
             touch_v[key] = v;
