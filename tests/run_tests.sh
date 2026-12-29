@@ -10,8 +10,19 @@ set -u
 cd "$(dirname "$0")/.."
 CC="${CC:-cc}"
 PY="${PYTHON:-python3}"
-# the pinned Node (tools/setup_toolchain.sh) for the web tests, where it is
+# the pinned Node and Zig (tools/setup_toolchain.sh), where they are: Node for the web tests; Zig's zig cc builds the
+# browser emulator and the .rfm1 (tools/build.py --web, --rfm1). Without either those tests are skipped, except in CI
+# (CI set, as GitHub's runners set it), which fetches both: there a missing one fails the run.
 [ -d .toolchain/node/bin ] && PATH="$PWD/.toolchain/node/bin:$PATH"
+have_web() { { [ -x "${ZIG:-}" ] || [ -x .toolchain/zig/zig ] || command -v zig >/dev/null 2>&1; } &&
+             command -v node >/dev/null 2>&1; }
+skip_web() {
+    if [ -n "${CI:-}" ]; then
+        echo "  FAIL $1: no Zig or no Node (tools/setup_toolchain.sh --only zig,node), and CI must run it"; FAIL=1
+    else
+        echo "  skip $1 (no Zig or no Node: tools/setup_toolchain.sh --only zig,node)"
+    fi
+}
 # the package's SDK files (tools/fm1pkg_make.py): AC79_SDK, the home checkout, else the pinned three in .toolchain/ac79-sdk
 [ -n "${AC79_SDK:-}" ] || [ ! -d "$HOME/fw-AC79_AIoT_SDK" ] || export AC79_SDK="$HOME/fw-AC79_AIoT_SDK"
 # gen_font.py's Pillow loads FriBiDi (raqm) from the system, and on macOS uv's Python doesn't look in Homebrew's lib
@@ -41,6 +52,13 @@ for hz in 10000 5000 2000 1000; do
         $OUT/input_rate_test_$hz && $CC -O2 -w -Ibsp/chip -Ibsp/boards/fm1 -DFM1_INPUT_HZ=$hz \
         -o $OUT/encoder_test_$hz tests/encoder_test.c && $OUT/encoder_test_$hz"
 done
+# the battery's slow average (device/batt_filter.h): exact on a constant reading, follows small steps (the old / 16 stopped
+# up to 15 counts away)
+run batt-filter sh -c "$CC -std=c11 -O2 -Wall -Wextra -Werror -Idevice -o $OUT/batt_filter_test tests/batt_filter_test.c && $OUT/batt_filter_test"
+# the boot guard's count of failed starts (device/bootguard.h): another build's words read as it, two builds in turn
+run bootguard sh -c "$CC -std=c99 -O2 -Wall -Wextra -Werror -o $OUT/bootguard_test tests/bootguard_test.c && $OUT/bootguard_test"
+# the battery's volts and charge from the counts (device/batt_volts.h)
+run batt-volts sh -c "$CC -std=c11 -O2 -Wall -Wextra -Werror -Idevice -o $OUT/batt_volts_test tests/batt_volts_test.c && $OUT/batt_volts_test"
 run trs sh -c "$CC -O2 -w -Ibsp/chip -Ibsp/boards/fm1 -Idevice -o $OUT/trs_test tests/trs_test.c && $OUT/trs_test"
 # USB audio around a render block (device/uac_mix.h) on felucca-bsp's usb.c: the recording without the computer's audio,
 # the computer's at plat_usb_play_gain and MASTER, muted still read; and without usb_audio_out
@@ -128,6 +146,21 @@ run sd-stream sh -c "$CC -std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-function
     -o $OUT/sd_stream_test tests/sd_stream_test.c && $OUT/sd_stream_test"
 run sd-stream-ahead sh -c "$CC -std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-function -DPLAT_HOST -DFM1B_SD_AHEAD=16 -DFM1B_SD_FINE=1 \
     -Iinclude -Ilib -Itests -o $OUT/sd_stream_ahead_test tests/sd_stream_test.c && $OUT/sd_stream_ahead_test"
+# a USB drive as the card (device/usbdisk.c, drive.c; fm1.toml usb_drive): SCSI on a model of a stick behind
+# felucca-bsp's bulk-only transport, beside the m-card's model, FatFs on both in turn; streams, faults, the drive pulled
+run usbdisk sh -c "$CC -std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-function -DPLAT_HOST -DFF_USE_MKFS=1 -Iinclude -Ilib \
+    -Itests -o $OUT/usbdisk_test tests/usbdisk_test.c && $OUT/usbdisk_test && \
+    $CC -std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-function -DPLAT_HOST -DFF_USE_MKFS=1 -DFM1B_SD_PROF=1 -Iinclude \
+    -Ilib -Itests -o $OUT/usbdisk_prof_test tests/usbdisk_test.c && $OUT/usbdisk_prof_test"
+# card samples' streams (lib/cards: card.c, cstream.c, dd4enc.c) on a FAT volume in memory with a model of the FM-1's
+# time: every WAV format played back exactly, loops, pitch, fragments, packing; timing cases that must play clean;
+# then with the read ahead (fm1.toml sd_read_ahead)
+run cards-stream sh -c "$CC -O2 -std=c99 -Wall -Wextra -Werror -Wno-unused-function -DPLAT_HOST -DFF_USE_MKFS=1 -DCS_LOWER_RATES=1 \
+    -Iinclude -Ilib -o $OUT/cards_stream_test tests/cards_stream_test.c lib/cards/cstream.c lib/cards/dd4enc.c -lm && \
+    $OUT/cards_stream_test"
+run cards-stream-ahead sh -c "$CC -O2 -std=c99 -Wall -Wextra -Werror -Wno-unused-function -DPLAT_HOST -DFF_USE_MKFS=1 \
+    -DCS_LOWER_RATES=1 -DFM1B_SD_AHEAD=16 -Iinclude -Ilib -o $OUT/cards_stream_ahead_test tests/cards_stream_test.c \
+    lib/cards/cstream.c lib/cards/dd4enc.c -lm && $OUT/cards_stream_ahead_test"
 # disk mode (device/msc.c) against a faked computer: residue, no medium, "medium changed", a WRITE never reaching a
 # medium put in during it, sync's answers; and the SD drive's writes on the host simulator's plain streams
 run msc sh -c "$CC -std=c99 -O1 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Idevice -o $OUT/msc_test \
@@ -136,6 +169,24 @@ run sd-host-disk sh -c "$CC -std=c99 -O1 -w -DPLAT_HOST -Iinclude -Ilib -o $OUT/
     tests/sd_host_disk_test.c && $OUT/sd_host_disk_test"
 run sd-example sh -c "$PY tools/build.py examples/sd --host >/dev/null && \
     FM1B_SD_IMAGE=$OUT/sd_card.img examples/sd/build/host/sd_host examples/sd/tests/sd.txt $OUT"
+# the card's files over USB (device/files.c): the simulator's commands (the copies read back compared), then
+# tools/fm1_files.py against the simulator (--serve) on a fresh card
+run card-files sh -c "FM1B_CARD_FILES=1 $PY tools/build.py examples/sd --host >/dev/null && \
+    FM1B_SD_IMAGE=$OUT/sd_card.img examples/sd/build/host/sd_host examples/sd/tests/files.txt $OUT && \
+    cmp tests/sd_test.c $OUT/source.c && cmp tests/msc_test.c $OUT/source2.c && \
+    $OUT/sd_test $OUT/sd_card.img >/dev/null && \
+    $PY tests/card_files_tool_test.py examples/sd/build/host/sd_host $OUT/sd_card.img && \
+    $OUT/sd_test $OUT/sd_card.img >/dev/null && \
+    node tests/card_files_web_test.mjs examples/sd/build/host/sd_host $OUT/sd_card.img && \
+    $PY tools/build.py examples/sd --host >/dev/null"
+# the same calls on a drive plugged into the computer (web/fm1files.js DriveFiles), on a drive in memory
+run drive-files node tests/drive_files_web_test.mjs
+# the remote over Bluetooth (device/ble_remote.h): SysEx packets from the link into a frame, answers into packets
+run ble-remote sh -c "$CC -std=c99 -O2 -Wall -Wextra -Werror -o $OUT/ble_remote_test tests/ble_remote_test.c && $OUT/ble_remote_test"
+# the Wi-Fi remote (device/wifi_remote.c): pairing by the code on the screen, then MIDI, the mirror's and the app's frames
+run wifi-remote sh -c "$CC -std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-function -o $OUT/wifi_remote_test tests/wifi_remote_test.c && $OUT/wifi_remote_test"
+# ... and built without wifi_ap (plat_wifi_ap_* not defined): how to join is never shown
+run wifi-remote-no-ap sh -c "$CC -std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-function -DFM1B_WIFI_AP=0 -o $OUT/wifi_remote_noap_test tests/wifi_remote_test.c && $OUT/wifi_remote_noap_test"
 run storage-pool sh -c "$CC -O2 -std=c99 -Wall -Wextra -Werror -Wno-unused-function -o $OUT/storage_pool_test \
     tests/storage_pool_test.c && $OUT/storage_pool_test"     # the pool (APP_STORE_POOL): the move, saves, cuts
 # the same with app.h APP_STORE_BOUNCE: the boot's move, the placeholders and the previous copy through the one page
@@ -151,11 +202,16 @@ run fm1-ports "$PY" tests/fm1_ports_test.py
 run remote-enc "$PY" tests/remote_enc_test.py
 run flash-ok sh -c "$CC -std=c99 -Wall -Wextra -Werror -o $OUT/flash_ok_test tests/flash_ok_test.c && $OUT/flash_ok_test"   # device/fm1_flash_ok.h: the flash parts the storage may use
 run midi-rel sh -c "$CC -O2 -std=c99 -Wall -Wextra -Werror -o $OUT/midi_rel_test tests/midi_rel_test.c && $OUT/midi_rel_test"   # include/midi_rel.h
-run boot-pack sh tests/boot_pack_test.sh               # the boot's LZMA load images (boot_pack = true)
+run boot-pack sh tests/boot_pack_test.sh               # the boot's load images (LZMA and, when installed, UPKR)
 # the screen reader's firmware side (device/announce.c, the one copy: fm1-reader's tools/sync_announce.sh copies it to
 # the firmwares not on fm1-base): the protocol, the SAY frames, ann_later's settling
 run announce sh -c "$CC -std=c99 -Wall -Wextra -Werror -Wno-unused-function -o $OUT/announce_test tests/announce_test.c && \
     $OUT/announce_test"
+# the halves the render missed, made up while Bluetooth audio streams (device/bt_catch.c)
+run bt-catch sh -c "$CC -std=c99 -Wall -Wextra -Werror -O2 -Idevice -o $OUT/bt_catch_test tests/bt_catch_test.c && $OUT/bt_catch_test"
+# Bluetooth MIDI clock (device/ble_clock.c): the hold of ticks coming in back to its level after one late burst, a DAW's
+# early clock still held evenly; going out, no tick lost when the main loop stalls
+run ble-clock sh -c "$CC -std=c99 -Wall -Wextra -Werror -O2 -Idevice -o $OUT/ble_clock_test tests/ble_clock_test.c && $OUT/ble_clock_test"
 # the half rendered aside (device/audio_commit.c) over a simulated audio DMA: copied only while its half is free
 run audio-commit sh -c "$CC -std=c99 -Wall -Wextra -Werror -O2 -Idevice -o $OUT/audio_commit_test \
     tests/audio_commit_test.c && $OUT/audio_commit_test"
@@ -179,6 +235,8 @@ run ram-run "$PY" tests/ram_run_test.py
 run romref "$PY" tests/romref_test.py
 # fm1.toml cpu2_stack (tools/build.py cpu2_stack_flags): the second core's job stack, its range and its stop message
 run cpu2-stack "$PY" tests/cpu2_stack_test.py
+# the build's note on 64-bit multiplies beside loads (tools/build.py mul64_near_loads): what counts as the product used
+run mul64-note "$PY" tests/mul64_note_test.py
 # fm1.toml bt_audio_jobs (tools/build.py bta_jobs_flags): needs cpu2, refused with cpu2_fallback
 run bta-jobs-flags "$PY" tests/bta_jobs_flags_test.py
 # app.h APP_RES_BASE against the app area's end (tools/build.py res_base): a region inside the app area stops the build
@@ -190,6 +248,8 @@ run store-place "$PY" tests/store_place_test.py
 # chip's ID (no digest: the serial of the firmwares out there, byte for byte; two digests: two serials)
 run usb-serial "$PY" tests/usb_serial_test.py
 run usb-serial-c sh -c "$CC -std=c99 -O2 -Wall -Wextra -Werror -Idevice -o $OUT/usb_serial_test tests/usb_serial_test.c && $OUT/usb_serial_test"
+# fm1.toml os (tools/build.py os_files, o2_level): which o2 units the firmware compiles at -Os; none: as before
+run os-units "$PY" tests/os_units_test.py
 # the check on an app's RAM code (tools/ramcode.py, plat.h PLAT_RAM_CODE): RAM -> RAM passes, into XIP fails
 run ramcode "$PY" tests/ramcode_test.py
 # the web installer's m-bootloader step (web/fm1ota.js installBoot) against a simulated FM-1, and finding the FM-1 by
@@ -225,6 +285,8 @@ run backup-noroom sh -c "$CC -std=c99 -Wall -Wextra -Werror -Wno-unused-function
     -o $OUT/backup_noroom_test tests/backup_test.c && $OUT/backup_noroom_test"   # a pool with no room to stage (rs_late)
 run backup-appbuf sh -c "$CC -std=c99 -Wall -Wextra -Werror -Wno-unused-function -O2 -DBACKUP_TEST_POOL -DBACKUP_TEST_APPBUF \
     -o $OUT/backup_appbuf_test tests/backup_test.c && $OUT/backup_appbuf_test"   # the app's buffer lent (APP_BACKUP_BUF)
+run backup-elsewhere sh -c "$CC -std=c99 -Wall -Wextra -Werror -Wno-unused-function -O2 -DBACKUP_TEST_POOL -DBACKUP_TEST_ELSEWHERE \
+    -o $OUT/backup_elsewhere_test tests/backup_test.c && $OUT/backup_elsewhere_test"   # objects the app keeps elsewhere, out of reach
 run backup-tool "$PY" tests/backup_tool_test.py $OUT/backup.bin
 # fm1.toml lcd_panel: device/lcd.c's init table walked with and without the panel's setup, and the build's flag
 run lcd-panel "$PY" tests/lcd_panel_test.py
@@ -334,11 +396,11 @@ run host-usb-audio "$PY" tests/host_usb_audio_test.py template/build/host/templa
 # the computer's audio as the app's input (APP_USB_ROUTE, plat_usb_audio_route): tests/route_app
 run host-usb-route sh -c "$PY tools/build.py tests/route_app --host && \
     $PY tests/host_usb_route_test.py tests/route_app/build/host/routetest_host tests/route_app/build/tests/usb_route"
-if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+if have_web; then
     rm -f template/build/rfm1/*.rfm1
     run rfm1 sh -c "$PY tools/build.py template --rfm1 && node tests/rfm1_test.mjs template/build/rfm1/*.rfm1"
 else
-    echo "  skip rfm1 (no emcc or node)"
+    skip_web rfm1
 fi
 # the simulated data area: a file put at its offset in each window, read back there by plat_data (tests/data.txt)
 run host-data sh -c "printf '\\022\\064\\126\\170' > $OUT/data4.bin && \
@@ -363,10 +425,13 @@ run sysex-app sh -c "$PY tools/build.py tests/sysex_app --host && \
 # the dim lights at any brightness (APP_DIM_LEVELS, plat_dim_ns) in the host simulator: tests/dim_app
 run dim-app sh -c "$PY tools/build.py tests/dim_app --host && \
     tests/dim_app/build/host/dimtest_host tests/dim_app/tests/dim.txt tests/dim_app/build/host"
-# the browser emulator (tools/build.py --web, emcc): the template's worklet and app.wasm under node (boot, screen, a
+# the backlight's level (plat_backlight) in the host simulator: tests/bl_app
+run bl-app sh -c "$PY tools/build.py tests/bl_app --host && \
+    tests/bl_app/build/host/bltest_host tests/bl_app/tests/bl.txt tests/bl_app/build/host"
+# the browser emulator (tools/build.py --web, zig cc): the template's worklet and app.wasm under node (boot, screen, a
 # key, MIDI in and out); its optional parts' build (fm1.toml emu); then each part's own test, tests/emu_NAME_test.mjs,
 # which builds what it needs (the template is left built as it is: resample, the part on without asking)
-if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+if have_web; then
     export PYTHON="$PY"
     run emu-build "$PY" tools/build.py template --web
     run emu node tests/emu_test.mjs template/build/emu
@@ -377,14 +442,14 @@ if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
     done
     run emu-plain "$PY" tools/build.py template --web
 else
-    echo "  skip emu (no emcc or node)"
+    skip_web emu
 fi
 # and in the browser emulator (web/emu/emu_web.c web_sx_in, web_sx_out_*), its app.wasm under node
-if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+if have_web; then
     run emu-sysex sh -c "$PY tools/build.py tests/sysex_app --web && node tests/sysex_web_test.mjs tests/sysex_app/build/emu"
     run companion-web sh -c "$PY tools/build.py tests/companion_app --web && node tests/companion_web_test.mjs tests/companion_app/build/emu"
 else
-    echo "  skip emu-sysex (no emcc or node)"
+    skip_web emu-sysex
 fi
 # the backup in the host simulator (backup, expect value) on a small app with backup = true: tests/backup_app (the
 # emulator's part "backup" has its own test, emu_backup_test.mjs, on the same app)
@@ -430,7 +495,8 @@ run stack-c1 sh -c "$CC -std=c99 -Wall -Wextra -Werror -Wno-unused-function -O2 
     $OUT/stack_c1_test"
 run host-dbgstats sh -c "mkdir -p $OUT/dbgstats && $H/template_host tests/dbgstats.txt $OUT/dbgstats && \
     $PY tests/dbgstats_host_test.py $H/template_host $OUT/dbgstats"
-# the companion services (device/companion.c) in the host simulator, through tools/fm1_companion.py: tests/companion_app
+# the companion services (device/companion.c) in the host simulator, through tools/fm1_companion.py: tests/companion_app,
+# and tests/companion_hooks_app for the parameters' optional hooks (APP_PARAM_EPOCH ...)
 run companion "$PY" tests/companion_test.py $OUT/companion
 # the companion page's zip files (web/companion/zip.js: "Back up all" and its restore) under node, read by Python's zipfile too
 if command -v node >/dev/null 2>&1; then

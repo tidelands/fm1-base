@@ -256,6 +256,17 @@ const resealed = (b) => {                                      // its CRCs right
   c.link.close();
 }
 {
+  // a firmware with two builds (ID "FM-1_11|FM-1_16", as LOOM-8 and LOOM-8 SD): either found, others refused
+  const PB2 = new Function(`"use strict";\n${m[1].replace('id: "FM-1_11"', 'id: "FM-1_11|FM-1_16"')}\nreturn PB;`)();
+  Object.assign(PB2.DELAY, PB.DELAY);
+  const find2 = (dev) => PB2.find(accessOf(dev), () => dev);
+  const a = await find2(new FakeFM1(img, { identity: "FM-1_16003800" }));
+  const b = await find2(new FakeFM1(img, { identity: "FM-1_11000300" }));
+  const e = await err(find2(new FakeFM1(img, { identity: "FM-1_906" })));
+  check(a && a.id === "FM-1_16003800" && b && b.id === "FM-1_11000300" && e && e.code === "model" && PB2.ID === "FM-1_11",
+        "two identities (FM-1_11|FM-1_16): either build found, another firmware refused");
+}
+{
   const dev = new FakeFM1(other, { stallAfter: 5 });
   const e = await err(PB.restore((await connect(dev)).link, img));
   check(e && e.code === "stopped" && same(dev.image, other), "the FM-1 stops asking: stopped, nothing changed");
@@ -366,6 +377,23 @@ const resealed = (b) => {                                      // its CRCs right
   const dev = new FakeFM1(other);
   const code = await PB.restore((await connect(dev)).link, PB.split(withsec).image);
   check(code === 0 && same(dev.image, img), "restore of the backup split from a file with sections");
+}
+{
+  // parts the firmware couldn't reach (its card out), left out of the backup: the last 8 records made 0xFFFF, CRC 0
+  const u16 = (b, o) => b[o] | b[o + 1] << 8, out = [...img.subarray(0, 16)], n = u16(img, 6);
+  for (let k = 0, pos = 16; k < n; k++) {
+    const ln = u16(img, pos + 2);
+    out.push(...(k < n - 8 ? img.subarray(pos, pos + 8 + ln) : [img[pos], img[pos + 1], 0xFF, 0xFF, 0, 0, 0, 0]));
+    pos += 8 + ln;
+  }
+  const c = PB.crc32(Uint8Array.from(out));
+  const part = Uint8Array.from([...out, c & 0xFF, c >>> 8 & 0xFF, c >>> 16 & 0xFF, c >>> 24]);
+  const p = PB.parse(part);
+  check(p.left === 8 && p.objs.length === n && PB.parse(img).left === 0, "parts left out: told apart from empty ones");
+  const sp = PB.split(PB.join(part, [{ tag: "LSMP", data: new Uint8Array(5) }]));
+  check(same(sp.image, part) && sp.sections.length === 1, "... the sections after such a backup found");
+  const r = await PB.backup((await connect(new FakeFM1(part))).link);
+  check(same(r.image, part), "... a backup with them kept as it came");
 }
 console.log(fails ? `backup page test FAILED (${fails})` : "backup page test passed");
 process.exit(fails ? 1 : 0);

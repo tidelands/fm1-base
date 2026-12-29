@@ -3,7 +3,48 @@
 /* fm1-base on the FM-1: plat.h over felucca-bsp's chip and board layers, the panel map, the USB rings and storage.
  * Part of the unity build (unity.c), after usb.c, storage.c and panel.c. */
 
+#if FM1B_MAPPS
+static uint8_t mapp_early;                          /* (an m-app's load, before the tick counts: main_fm1.c mapp_boot) */
+uint32_t plat_ms(void) { return mapp_early ? fm1_ticks() / (1000u * FM1_TICKS_PER_US) : fm1_ms; }
+#else
 uint32_t plat_ms(void) { return fm1_ms; }
+#endif
+
+/* The backlight's brightness (plat_backlight): PA2 switched by the 10 kHz TIMER5 tick (bl_tick, main_fm1.c), lit on
+ * `level` of every 16 ticks. The ticks are taken in bit-reversed order (0 8 4 12 2 10 ...), so the lit ticks are spread
+ * as evenly as can be: at level 8 the light flips every tick (5 kHz), at level 4 it is dark for 3 ticks in 4. Full
+ * current while lit, so the colour does not shift. PA2 is written in the tick (every tick while dimmed, never at full),
+ * so no other write of port A races with it; the panel's own init (fm1_lcd_hw_init) lights it, and bl_lit follows.
+ * The FM-1's backlight driver latches off when PA2 stays dark for more than about half a millisecond (level 2's 0.7 ms
+ * gaps did, on the user's unit, 2026-12-06), and only a power-off brings it back, not a restart or a panel init. So:
+ * no level under PLAT_BACKLIGHT_MIN (4: gaps of 0.3 ms), and wherever the tick stops (a flash window, unity.c
+ * FM1_FLASH_ENTER; the radio's start, radio.c; a crash) PA2 is lit first. */
+#if FM1B_BACKLIGHT
+static volatile uint8_t bl_level = PLAT_BACKLIGHT_FULL, bl_lit = 1;
+static uint8_t bl_ph;
+static const uint8_t bl_rev[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+
+void plat_backlight(uint32_t level)
+{
+    bl_level = (uint8_t)(level > PLAT_BACKLIGHT_FULL ? PLAT_BACKLIGHT_FULL
+                         : level < PLAT_BACKLIGHT_MIN ? PLAT_BACKLIGHT_MIN : level);
+}
+uint32_t plat_backlight_level(void) { return bl_level; }
+
+static inline void bl_tick(void)                    /* TIMER5's ISR, every tick */
+{
+    uint32_t lv = bl_level, want;
+    bl_ph = (uint8_t)((bl_ph + 1u) & 15u);
+    want = bl_rev[bl_ph] < lv;
+    if (lv < PLAT_BACKLIGHT_FULL || !bl_lit) {     /* dimming: every tick (a flash window may have lit it); full: once */
+        fm1_lcd_backlight(want);
+        bl_lit = (uint8_t)want;
+    }
+}
+#else
+void plat_backlight(uint32_t level) { (void)level; }   /* (fm1.toml backlight off: always full) */
+uint32_t plat_backlight_level(void) { return PLAT_BACKLIGHT_FULL; }
+#endif
 
 /* remote control over USB-MIDI (main_fm1.c remote_frame, tools/fm1_remote.py): buttons and keys held, turns and
  * MASTER, added to the panel's own, so a program can drive the app as a player would */
@@ -19,11 +60,15 @@ uint32_t plat_buttons(void)
     for (i = 0; i < NB; i++)
         if (raw & (1u << panel.btn[i]))
             out |= 1u << i;
+#if FM1B_WIFI_REMOTE && !defined(APP_WIFI_ADMIT)    /* (APP_WIFI_ADMIT: the app lets devices in, PLAY is its alone) */
+    if (wr_play((int)(out >> B_PLAY & 1u)))         /* (a device waiting on Wi-Fi: the panel's PLAY lets it in) */
+        out &= ~(1u << B_PLAY);
+#endif
     return out | remote.btn | mirror_in_buttons();
 }
 
 uint32_t plat_keys(void) { return (fm1_in.notes | remote.keys | mirror_in_keys()) & ((1u << NKEYS) - 1u); }
-static uint32_t plat_remote_keys(void) { return remote.keys; }
+static uint32_t plat_remote_keys(void) { return remote.keys | mirror_in_keys(); }   /* both remotes (lib/touch.c: kept on touch-read keys) */
 
 int32_t plat_enc(int role)
 {
@@ -45,6 +90,7 @@ uint32_t plat_master(void) { return master_pos; }
 #if !PLAT_SMK37                                   /* (the SMK's battery, lights, MASTER: plat_smk37.c) */
 /* the battery: ADC ch3 (its divider), a slow average by the main loop. The stock firmware's thresholds, as X0X, melodee
  * and dxsloop use them, give 0-3 bars; there is no charger line, so a USB host means power */
+#include "batt_volts.h"                         /* its volts (plat_battery_mv) */
 static int32_t batt_raw;
 static int8_t batt_bars = -1;
 int plat_battery(void)                           /* (a level moves once the reading is 4 past its threshold) */
@@ -64,16 +110,12 @@ int plat_battery(void)                           /* (a level moves once the read
 }
 #ifdef APP_BATTERY_RAW
 int32_t plat_battery_raw(void) { return batt_raw; }
-/* the supply (plat_battery_charging): the chip's P33 power registers, read by the main loop (device/main_fm1.c, twice a second,
- * interrupts off: the P33 bus is shared). JieLi AC79 SDK include_lib/driver/cpu/wl82/asm/p33.h: LDO5V_DET_GET = P3_LDO5V_CON
- * (0xA1) bit 5, IS_CHARGE_EN = P3_CHG_CON0 (0x1A) bit 0, CHARGE_FULL_FLAG_GET = P3_CHG_READ (0x19) bit 0 */
-static int8_t supply_st = -1;
-static void plat_supply_read(void)
-{
-    uint8_t ldo = fm1_p33_read(0xA1u), con = fm1_p33_read(0x1Au), rd = fm1_p33_read(0x19u);
-    supply_st = !(ldo & 0x20u) ? 0 : (con & 1u) && !(rd & 1u) ? 2 : 1;
-}
-int plat_battery_charging(void) { return supply_st; }
+/* plat_battery_charging: -1, the chip cannot tell. Measured on an FM-1: with USB power connected the chip's 5 V detect and
+ * charger registers (P33: P3_LDO5V_CON 0xA1, P3_CHG_CON0 0x1A, P3_CHG_READ 0x19) all read 0 (a dump of the whole P33 block
+ * with and without USB power differs nowhere), the PMU's LDO5V ADC channel reads about 0, and the AC7911B's QFN48 has no LDO5V
+ * pin. The charger is a separate IC with its own LED. They used to be read here, and said "on the cell" while it charged. */
+int plat_battery_charging(void) { return -1; }
+int32_t plat_battery_mv(void) { return batt_mv(batt_raw); }
 #endif
 
 
@@ -196,21 +238,59 @@ static volatile uint8_t in_tick;
 #include "plat_lock.c"
 #ifdef APP_SYSEX
 /* (built for an app that talks SysEx, APP_SYSEX: another's image stays as it was, byte for byte) */
-int plat_sysex_send(const uint8_t *frame, uint32_t n) { return usb.config ? ota_wire_send(frame, n) : -1; }
+#if FM1B_WIFI_REMOTE
+#include "net_sysex.c"                          /* the app's SysEx over the Wi-Fi remote (nx_on: the peer asked last) */
+#define NX_ON() nx_on()
+#else
+#define NX_ON() 0
+#endif
+int plat_sysex_send(const uint8_t *frame, uint32_t n)
+{
+#if FM1B_BLE_REMOTE
+    if (br_to_link())
+        return br_hook(frame, n);               /* (an answer to the remote over Bluetooth: ble_remote.h) */
+#endif
+#if FM1B_WIFI_REMOTE
+    if (NX_ON())
+        return nx_out(frame, n) | nx_flush();
+#endif
+    return usb.config ? ota_wire_send(frame, n) : -1;
+}
 uint32_t plat_sysex_room(void)
 {
+    if (NX_ON())
+        return 600u;                            /* (the peer's datagrams: no ring to wait for) */
     return !usb.config || usb.suspended || sx_busy ? 0u : (SXQ - (so_w - so_r)) * 3u;   /* (3 bytes a USB-MIDI packet) */
 }
-uint32_t plat_sysex_queued(void) { return (so_w - so_r) * 3u; }
-uint32_t plat_usb_session(void) { return usb.config ? usb.resets + 1u : 0u; }   /* (usb.c counts the bus resets) */
+uint32_t plat_sysex_queued(void) { return NX_ON() ? 0u : (so_w - so_r) * 3u; }
+void plat_sysex_take(void) { sx_collect = 0; }   /* (usb.c: the frame being read is not queued; its F7 finds nothing to queue) */
+uint32_t plat_usb_session(void)                 /* (usb.c counts the bus resets; a network peer's sessions apart from them) */
+{
+#if FM1B_WIFI_REMOTE
+    if (NX_ON())
+        return 0x80000000u | nx.session;
+#endif
+    return usb.config ? usb.resets + 1u : 0u;
+}
+int plat_usb_alive(void) { return usb.config && !usb.suspended; }   /* (usb.config stays set when the cable is pulled; usb.suspended says the bus went idle) */
 /* a stream: usb.c's SysEx ring held (sx_busy: ep1_tx sends no note, ann_wire_send waits) from begin to end, a USB-MIDI
  * packet into it each 3 bytes (CIN 4: more follow; 5..7: the last, with F7) */
 static struct {
     uint8_t on, cut, k, acc[3];
+#if FM1B_WIFI_REMOTE
+    uint8_t net;                                /* the stream goes to the network peer (net_sysex.c) */
+#endif
     uint32_t ms, held;                          /* the last begin or put (fm1_ms); streams let go (plat_sysex_hold) */
 } sxs;
 int plat_sysex_begin(void)
 {
+#if FM1B_WIFI_REMOTE
+    sxs.net = (uint8_t)NX_ON();
+    if (sxs.net) {
+        sxs.on = 1, sxs.cut = 0, sxs.k = 0, sxs.ms = fm1_ms;
+        return 0;
+    }
+#endif
     if (!usb.config || sx_busy)
         return -1;
     sx_busy = 1;
@@ -247,6 +327,13 @@ int plat_sysex_put(const uint8_t *p, uint32_t n)
     if (!sxs.on || sxs.cut)
         return -1;
     sxs.ms = fm1_ms;
+#if FM1B_WIFI_REMOTE
+    if (sxs.net) {
+        if (nx_out(p, n))
+            sxs.cut = 1;
+        return sxs.cut ? -1 : 0;
+    }
+#endif
     for (i = 0; i < n; i++) {
         if (sxs.k == 3u && sxs_pkt(4u)) {       /* (a full packet goes when the next byte comes: the last carries F7) */
             sxs.cut = 1;
@@ -259,6 +346,13 @@ int plat_sysex_put(const uint8_t *p, uint32_t n)
 int plat_sysex_end(void)
 {
     int rc = -1;
+#if FM1B_WIFI_REMOTE
+    if (sxs.net) {
+        rc = sxs.on && !sxs.cut ? nx_flush() : (nx_flush(), -1);
+        sxs.on = 0, sxs.net = 0;
+        return rc;
+    }
+#endif
     if (sxs.on && !sxs.cut && sxs.k) {
         if (sxs.k < 3u)
             sxs.acc[2] = 0;
@@ -298,8 +392,67 @@ int plat_boot_read(uint32_t off, void *dst, uint32_t n)   /* (unity.c st_read: t
 {
     return flash_ok && plat_in(off, n, 0u, 0x4000u) ? st_read(off, dst, n) : -1;
 }
+#if FM1B_ERASE_SLICED
+/* an erase stepped from the main loop (plat_data_erase_begin / _more): a window a call, suspended between them. Any
+ * other flash call here finishes it first (pe_finish): nothing is programmed or erased while one is suspended */
+static fls_job_t pe_job;
+static uint32_t pe_off;
+static uint8_t pe_on;
+int plat_data_erase_more(void)
+{
+    if (!pe_on)
+        return 0;
+    fm1_wdt_feed();
+    int rc;
+    const uint32_t t0 = fm1_ticks();
+    do {                                          /* (windows for ~3 ms a call: one a call made a sector's erase take
+                                                   * seconds of passes, slice starts written late, dry starts,
+                                                   * 2026-12-09; the interrupts run between windows) */
+        if (pe_job.windows >= FLS_SLICES_MAX)
+            pe_job.slice_us = 0;                  /* (no progress: the rest in one window) */
+        rc = fl_erase_window(pe_off, FLS_RESUME, &pe_job);
+    } while (rc == FLS_SUSPENDED && fm1_ticks() - t0 < 3000u * FM1_TICKS_PER_US);
+    if (rc == FLS_SUSPENDED)
+        return 1;
+    pe_on = 0;
+    if (pe_job.held)
+        FL_ERASE_HELD();
+    if (rc >= 0)
+        rc = fl_erase_stepped_end(pe_off, &pe_job);   /* (not seen blank: erased again whole) */
+    return rc < 0 ? rc : 0;
+}
+static int pe_finish(void)
+{
+    int rc = 0;
+    while (pe_on)
+        rc = plat_data_erase_more();
+    return rc;
+}
+int plat_data_erase_begin(uint32_t off)
+{
+    if (pe_finish() < 0 || !flash_ok || (off & 0xFFFu) || !PLAT_DATA_OK(off, 0x1000u) || DATA_STORE_HIT(off, 0x1000u))
+        return -1;
+    fm1_wdt_feed();
+    fls_job_t z = {0};
+    pe_job = z;
+    pe_job.slice_us = FLS_SLICE_NOW();
+    const int rc = fl_erase_window(off, FLS_START, &pe_job);
+    if (rc == FLS_SUSPENDED) {
+        pe_off = off;
+        pe_on = 1;
+        return 1;
+    }
+    return rc < 0 ? rc : 0;
+}
+#else
+static int pe_finish(void) { return 0; }
+int plat_data_erase_begin(uint32_t off) { return plat_data_erase(off) ? -1 : 0; }
+int plat_data_erase_more(void) { return 0; }
+#endif
 int plat_data_erase(uint32_t off)
 {
+    if (pe_finish() < 0)
+        return -1;
 #if !FM1B_ERASE_SLICED
     uint32_t took;
 #endif
@@ -318,7 +471,15 @@ int plat_data_write(uint32_t off, const void *src, uint32_t n)   /* page program
                                                                  * clear in place, nothing erased, nothing read back
                                                                  * (plat.h's promise: keep it so) */
 {
+    if (pe_finish() < 0)
+        return -1;
+#if FM1B_ERASE_SLICED
+    if (usb_audio_taken())                                      /* (in windows while USB audio is taken) */
+        return flash_ok && PLAT_DATA_OK(off, n) && !DATA_STORE_HIT(off, n) ? fl_write_sliced(off, src, n) : -1;
     return flash_ok && PLAT_DATA_OK(off, n) && !DATA_STORE_HIT(off, n) ? fl_write(off, src, n) : -1;
+#else
+    return flash_ok && PLAT_DATA_OK(off, n) && !DATA_STORE_HIT(off, n) ? fl_write(off, src, n) : -1;
+#endif
 }
 /* a pull from the host in the update's framing (ota.c ota_read), and how long it may take */
 int plat_host_read(uint32_t addr, uint8_t *dst, uint32_t n) { return n > 512u ? -1 : ota_read(addr, dst, n); }
@@ -330,6 +491,12 @@ void plat_host_patience(uint32_t try_ms, uint32_t total_ms)
 /* USB audio full: the render at full level for the USB audio input, MASTER after it (main_fm1.c render_block) */
 static volatile uint8_t uac_full;
 void plat_usb_audio_full(int on) { uac_full = (uint8_t)(on != 0); }
+/* USB audio with the app's channels presented as the stereo input (fm1.toml usb_audio_stereo) */
+#if FM1B_UAC_2CH
+void plat_usb_audio_stereo(int on) { usb_uac_stereo(on != 0); }
+#else
+void plat_usb_audio_stereo(int on) { (void)on; }
+#endif
 /* USB audio output as the app's input (app.h APP_USB_ROUTE): the route asked, and the block app_render may read
  * (main_fm1.c render_block); without usb_audio_out, never a block */
 #ifdef APP_USB_ROUTE
@@ -419,7 +586,8 @@ static void midi_counted(int port, int out, uint32_t pkt)
 uint32_t plat_midi_count(int port, int out) { return port >= 0 && port < NPORTS ? midi_n[port][!!out] : 0; }
 uint32_t plat_midi_ago(int port, int out)
 {
-    return port < 0 || port >= NPORTS || !midi_t[port][!!out] ? 0xFFFFFFFFu : plat_ms() - midi_t[port][!!out];
+    uint32_t t = port < 0 || port >= NPORTS ? 0 : midi_t[port][!!out], ago = plat_ms() - t;
+    return !t ? 0xFFFFFFFFu : (int32_t)ago < 0 ? 0 : ago;    /* (| 1u: the stamp can be 1 ms ahead) */
 }
 uint32_t plat_midi_out_room(uint32_t to)
 {
@@ -584,7 +752,15 @@ _Static_assert(sizeof(FM1B_USB_SERIAL_MIX) == 25, "FM1B_USB_SERIAL_MIX: 24 hex d
 const char *FELUCCA_USB_SERIAL_FN(void)
 {
     static char sn[25];
+#if FM1B_UAC_2CH
+    /* presented as the stereo input, another device to the computer (as for another configuration: usb_serial_mix.h) */
+    (void)usb_serial_make(sn, plat_chip_uid(), FM1B_SERIAL_MIX);
+    if (uac_two && sn[0])
+        sn[23] = "0123456789ABCDEF"[usb_serial_nibble(sn[23]) ^ 8u];
+    return sn;
+#else
     return usb_serial_make(sn, plat_chip_uid(), FM1B_SERIAL_MIX);
+#endif
 }
 #endif
 int plat_dev_id(void) { return plat_uid_hash16(plat_chip_uid()); }

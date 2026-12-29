@@ -17,8 +17,10 @@
 #ifndef FM1B_WIFI_TUNE
 #define FM1B_WIFI_TUNE WT_ALL            /* the switches on when the record chose none (an app may say otherwise) */
 #endif
+#ifndef WT_FAST_W0                       /* (an app may choose another, e.g. OFDM: FM1_WIFI_TXWI(1, mcs), and WT_FAST_KBPS) */
 #define WT_FAST_W0 FM1_WIFI_RATE_CCK2    /* (f)'s rate: see wifi_tune.h and the report on fm1-next-wififix for the choice */
 #define WT_FAST_KBPS 2000u
+#endif
 #define WT_FILT_JANK (FM1_WIFI_RX_FILTER_STA | 8u)   /* MODE JANK: the station's, and Ralink's DROP_NOT_MYBSS: frames of another BSSID (0x1010, the
                                           * group's) never reach the DMA: another group on the channel costs no pass. Not yet
                                           * confirmed on an FM-1 (wifi tune without b: everything in, jn_heard drops them) */
@@ -39,7 +41,7 @@ static struct {
     uint8_t x187[WT_187_LEN];
 } wt;
 
-static uint32_t wt_mask(void) { return wt_mask_from(wn_st.rsv, FM1B_WIFI_TUNE); }
+static uint32_t wt_mask(void) { return wt_mask_from((uint8_t)(wn_st.rsv & ~WN_RSV_SW), FM1B_WIFI_TUNE); }
 static int wt_assoc(void)                /* the station is associated (keys, DHCP or up): (b), (c) apply */
 {
 #if FM1B_WIFI_AP
@@ -190,9 +192,9 @@ uint32_t plat_wifi_tune_get(void) { own_store_load(); return wt_mask(); }
 void plat_wifi_tune_set(uint32_t mask)
 {
     own_store_load();
-    if (wt_mask_keep(mask) == wn_st.rsv)
+    if (wt_mask_keep(mask) == (wn_st.rsv & ~WN_RSV_SW))
         return;
-    wn_st.rsv = wt_mask_keep(mask);
+    wn_st.rsv = (uint8_t)(wt_mask_keep(mask) | (wn_st.rsv & WN_RSV_SW));   /* (the switches' bits, JANK and USB ETH, stay) */
     own_store_changed();
     wt_cal_apply();                      /* ((b), (c), (f) at the next pass) */
 }

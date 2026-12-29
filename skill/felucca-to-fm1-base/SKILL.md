@@ -11,7 +11,7 @@ the parts every FM-1 firmware needs:
 - **felucca-bsp** (github.com/hugelton/felucca-bsp): the chip and board layer, the update loader, the package and
   install tools. Leo Kuroshita approved his Felucca code here under MPL-2.0 (felucca-bsp#4), and keremimo his part
   of `usb.c` (felucca-bsp#3).
-- **fm1-base** (github.com/charlesvestal/fm1-base): everything above the hardware (screen and drawing, panel and
+- **fm1-base** (github.com/tidelands/fm1-base): everything above the hardware (screen and drawing, panel and
   keys, audio, MIDI over USB and TRS, storage, safe mode, the screen reader, Bluetooth, WiFi, USB audio, screen
   mirroring, backup and restore), a host simulator and a browser emulator, the build, and a template app. It includes
   felucca-bsp as `bsp/`.
@@ -42,7 +42,7 @@ files show the result.
 - **What it takes to build.** The JieLi toolchain and the AC79 SDK, and on macOS Docker or podman to run the
   toolchain (fm1-base's `README.md` and `tools/get_toolchain.sh`); Python 3 with Pillow (with libraqm, for the fonts);
   `gh`, GitHub's command line, signed in (the provenance check reads Felucca's pull requests with it); an FM-1 on USB
-  for step 4. Emscripten and Node.js are optional (the browser builds).
+  for step 4. Zig and Node.js are optional (the browser builds; tools/setup_toolchain.sh --only zig,node fetches both, pinned).
 - **Words used below.** The *package* is the installable firmware file (`.fwsc`); its *identity* (`FM-1_` and
   digits, set by `id_prefix` in `fm1.toml` and the version) is how the installer and the FM-1 tell firmwares and
   versions apart. *Store objects* are what a firmware saves in flash, each at a fixed address (`APP_STORE_MAP`).

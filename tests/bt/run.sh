@@ -22,9 +22,10 @@ SAN="-fsanitize=address,undefined -fno-sanitize-recover=all"
 san_runs "$SAN" || SAN="-fsanitize=undefined -fno-sanitize-recover=all"
 san_runs "$SAN" || SAN=""
 T=tests/bt
+TLIBS=
 t() {   # t NAME SOURCE [FLAGS...]: build SOURCE with FLAGS as NAME and run it
     name="$1"; src="$2"; shift 2
-    if $CC -Wextra $SAN "$@" -o "$OUT/$name" "$T/$src" > "$OUT/$name.log" 2>&1 && "$OUT/$name" >> "$OUT/$name.log" 2>&1; then
+    if $CC -Wextra $SAN "$@" -o "$OUT/$name" "$T/$src" $TLIBS > "$OUT/$name.log" 2>&1 && "$OUT/$name" >> "$OUT/$name.log" 2>&1; then
         echo "  ok   bt/$name"
     else
         echo "  FAIL bt/$name (see $OUT/$name.log)"
@@ -32,6 +33,7 @@ t() {   # t NAME SOURCE [FLAGS...]: build SOURCE with FLAGS as NAME and run it
         FAIL=1
     fi
 }
+TLIBS=-lm t bt_rate bt_rate_test.c   # Bluetooth audio from the I2S clock to 44,100 (bt/br/bt_rate.c)
 t ble_prim ble_prim_test.c
 t ble_time ble_time_test.c
 t ble_stack ble_stack_test.c
@@ -49,13 +51,16 @@ t ble_scan_driver ble_scan_driver_test.c -I$T/ble_fake
 t ble_scan_driver_nodiag ble_scan_driver_test.c -I$T/ble_fake -DBLE_DIAG=0
 t ble_scan ble_scan_test.c
 t ble_central ble_central_test.c
+t ble_central_aux ble_central_test.c -DBLE_AUX=1    # a device's settings service (app.h APP_BLE_AUX)
 t ble_central_min ble_central_test.c -DBLE_CENTRAL=3
+t ble_central_min_aux ble_central_test.c -DBLE_CENTRAL=3 -DBLE_AUX=1
 t ble_central_min_bond ble_central_test.c -DBLE_CENTRAL=3 -DFELUCCA_BLE_BOND=1
 t ble_stack_central_min ble_stack_test.c -DBLE_CENTRAL=3
 t ble_central_driver ble_central_driver_test.c -I$T/ble_fake
 t ble_central_driver_nodiag ble_central_driver_test.c -I$T/ble_fake -DBLE_DIAG=0
 t ble_midi ble_midi_test.c
 t bt_coex bt_coex_test.c
+t bt_coex_packed bt_coex_test.c -DCOEX_PACKED   # the start-up program unpacked first (boot_pack = "upkr")
 t bt_inq bt_inq_test.c
 t bt_crypto bt_crypto_test.c
 t bt_ssp bt_ssp_test.c
@@ -67,8 +72,12 @@ t bt_l2cap bt_l2cap_test.c
 t bt_sdps bt_sdps_test.c
 t bt_avrcp bt_avrcp_test.c
 t bt_avdtp bt_avdtp_test.c
+# a device with several audio sinks: bt_acl.c's own AVDTP answers, cut out of it
+sed -n '/^static void ba_av_cmd(/,/^static void ba_chan_open(/p' bt/br/bt_acl.c | sed '$d' > "$OUT/bt_av_in.inc"
+t bt_sinks bt_sinks_test.c -I"$OUT"
 # the frames kept for the app's render jobs (bt_keep.c): their bytes after a flush, two callers
 t bt_keep bt_keep_test.c -O2 -w
+t bt_pace bt_pace_test.c -O2
 t bt_sbc bt_sbc_test.c -O2 -w -I$T/ref/sbc_dec $T/ref/sbc_dec/*.c -lm
 # FM-1 to FM-1: two whole stacks, units built apart
 F2F=1

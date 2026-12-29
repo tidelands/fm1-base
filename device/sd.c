@@ -15,23 +15,16 @@
  * is not established (the card's DI wants 0xFF there; m-card pulls it up), so reads go by DMA only once 4 reads of
  * two sectors that way came in with good CRCs; else the card is started again and reads go byte by byte (~1 MB/s).
  *
- * A read or write that fails is tried again, up to SD_TRIES times; after each second failure the clock steps down
- * one (sd.step). Errors: plat.h SD_E_*. */
+ * A read or write that fails is tried again, up to SD_TRIES times; after a second damaged block in a row (a CRC
+ * error) the clock steps down one (sd.step). Other failures (the card busy past SD_SILENT_MS, an error token, a
+ * command refused) are tried again at the same clock: a slower clock doesn't help a busy card, and it halves what
+ * the card can stream until the next start (seen on the user's m-card, 2026-12-07: 139 retries, no CRC errors,
+ * stepped down to 5 MHz, the samples starved). Errors: plat.h SD_E_*. */
 
 #ifndef SD_TRIES
 #define SD_TRIES 4
 #endif
-#if FM1B_CPU_396
-#define SD_LSB_KHZ 66000u
-#define SD_LSB_TOP 66000u
-#elif defined(APP_CPU_396)                 /* (the clock the app's choice: the start's divider for the faster) */
-#define SD_LSB_KHZ (plat_cpu_396() ? 66000u : 60000u)
-#define SD_LSB_TOP 66000u
-#else
-#define SD_LSB_KHZ 60000u                  /* SPI1's source: LSB, 60 MHz at the stock 360 MHz */
-#define SD_LSB_TOP 60000u
-#endif
-#define SD_BAUD_SLOW ((SD_LSB_TOP + 399u) / 400u - 1u)          /* 400 kHz at most: the start */
+#include "sd_wake.c"                    /* the clocks, the commands' CRC, sd_wake */
 #ifndef FM1B_SD_FINE
 #define FM1B_SD_FINE 0
 #endif
@@ -42,16 +35,30 @@ static const uint16_t SD_BAUDS[] = {2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, SD_BAUD
 static const uint16_t SD_BAUDS[] = {2u, 3u, 5u, 11u, SD_BAUD_SLOW};   /* LSB / (b + 1) */
 #endif
 #define SD_NBAUDS (sizeof SD_BAUDS / sizeof SD_BAUDS[0])
+#ifndef SD_STEP0
+#define SD_STEP0 0u                        /* (a test: the clock search starts this many steps down) */
+#endif
 #define SD_ACMD 0x80u
-#define SD_R1_IDLE 0x01u
 #define SD_R1_ILLEGAL 0x04u
 
 static struct {
     int8_t state;                          /* 1 started, 0 not, < 0 the last start's error */
     uint8_t hc, ver, dma, step, stepped;   /* block addressing (SDHC / SDXC); 1 / 2; reads by DMA; SD_BAUDS[step] */
-    uint32_t sectors, crc_errors, retries;
+    uint8_t hs;                            /* High Speed (CMD6) */
+    uint32_t sig_n, sig_t0;                /* damaged blocks since sig_t0 (sd_slower) */
+    uint32_t stops, stop_late, stop_bad, stop_raw;   /* CMD12s; their R1 after a byte or more; refused or none (the
+                                                      * last four such answers, a byte each) */
+    uint32_t slow_us, slow_ms, lend_us, lend_ms;   /* the longest card session and LCD lend so far, and when
+                                                    * (plat_sd_info: what holds the main loop up) */
+    uint32_t sectors, crc_errors, retries, why[SD_NWHY];
+    uint8_t token;                         /* the last error token (plat_sd_info) */
 } sd;
-static uint8_t sd_blk[512] __attribute__((aligned(4))) PLAT_POOL;   /* a block when the caller's buffer can't take DMA */
+#if FM1B_MAPPS
+#define SD_PLACE                           /* (.bss, below where an m-app is loaded: main_fm1.c mapp_boot) */
+#else
+#define SD_PLACE PLAT_POOL
+#endif
+static uint8_t sd_blk[512] __attribute__((aligned(4))) SD_PLACE;   /* a block when the caller's buffer can't take DMA */
 
 /* A call's time budget: every wait and retry stops at its deadline, so a card that's gone or stuck busy (its DO held
  * low) costs a call SD_CALL_MS at most, not the sum of each step's own limit; with the card then taken for lost
@@ -132,18 +139,6 @@ static uint16_t sd_crc16(const uint8_t *p, uint32_t n)
     return (uint16_t)c;
 }
 
-static uint8_t sd_crc7(const uint8_t *p, uint32_t n)   /* the commands' (x^7 + x^3 + 1), in bits 7..1 */
-{
-    uint32_t c = 0, i, b;
-    for (i = 0; i < n; i++)
-        for (b = 0x80u; b; b >>= 1) {
-            c <<= 1;
-            if ((c & 0x80u) ^ (p[i] & b ? 0x80u : 0u))
-                c ^= 0x09u;
-        }
-    return (uint8_t)(c << 1 & 0xFEu);
-}
-
 static int sd_ready(uint32_t ms)           /* the card not busy (its DO high) within ms */
 {
     uint32_t t0 = plat_ms();
@@ -153,6 +148,9 @@ static int sd_ready(uint32_t ms)           /* the card not busy (its DO high) wi
     } while (plat_ms() - t0 < ms && !sd_late());
     return 0;
 }
+
+/* CMD12's answer: none, or an error bit, and the card can't be trusted to have stopped (it may stream on) */
+static int sd_stop_bad(uint8_t r) { return r == 0xFFu || (r & 0x7Eu); }
 
 /* a command, the card left selected for what follows: its R1 (0xFF: none). An ACMD sends CMD55 first, which is no
  * ACMD (tools/stack_depth.py bounds this recursion at 2) */
@@ -185,6 +183,15 @@ static uint8_t sd_cmd(uint32_t c, uint32_t arg)
         fm1_sd_xfer(0xFFu);                /* CMD12's stuff byte */
     for (i = 0; i < 10 && (r = fm1_sd_xfer(0xFFu)) & 0x80u; i++)
         ;
+    if (c == 12u) {                        /* (a trace: what a stop's answer looked like) */
+        sd.stops++;
+        if (i)
+            sd.stop_late++;
+        if (sd_stop_bad(r)) {
+            sd.stop_bad++;
+            sd.stop_raw = sd.stop_raw << 8 | r;
+        }
+    }
     return r;
 }
 
@@ -213,20 +220,34 @@ static int sd_data_body(uint8_t *p, uint32_t n, int dma)
     return 0;
 }
 
+/* in place of a block's start token: an error token (0000xxxx, the card's own error: counted, kept), or a start token
+ * misread (any other byte: the clock too fast for the board under load; 115 in 90 s at 20 MHz on the user's m-card,
+ * none at 15, 2026-12-10), a damaged block as far as the clock is concerned (sd_slower) */
+static int sd_token(uint8_t t)
+{
+    if (t & 0xF0u) {
+        sd.why[SD_WHY_GARBLED]++;
+        return SD_E_CRC;
+    }
+    sd.why[SD_WHY_TOKEN]++;
+    sd.token = t;
+    return SD_E_READ;
+}
+
 static int sd_data_in(uint8_t *p, uint32_t n, int dma)   /* one data block in: its start token, then sd_data_body */
 {
     uint32_t t0 = plat_ms();
     uint8_t t;
     while ((t = fm1_sd_xfer(0xFFu)) == 0xFFu)
-        if (plat_ms() - t0 > 250u || sd_late())   /* (a read takes 100 ms at most) */
+        if (plat_ms() - t0 > 250u || sd_late()) {   /* (a read takes 100 ms at most) */
+            sd.why[SD_WHY_SILENT]++;
             return SD_E_TIMEOUT;
+        }
     if (t != 0xFEu)
-        return SD_E_READ;                  /* an error token */
+        return sd_token(t);                /* an error token */
     return sd_data_body(p, n, dma);
 }
 
-/* CMD12's answer: none, or an error bit, and the card can't be trusted to have stopped (it may stream on) */
-static int sd_stop_bad(uint8_t r) { return r == 0xFFu || (r & 0x7Eu); }
 
 static int sd_read_run(uint32_t lba, uint8_t *p, uint32_t n, int dma)
 {
@@ -299,22 +320,44 @@ static int sd_write_run(uint32_t lba, const uint8_t *p, uint32_t n)
     return 0;
 }
 
-static void sd_slower(void)                /* after a second failure in a row: the clock one step down */
+/* after a damaged block (a CRC error or a garbled token): the clock one step down at a second in a row, or at the
+ * SD_SIG_MAXth within SD_SIG_MS (scattered ones: a clock at the board's edge under load fails a block in a hundred
+ * or so, never two in a row) */
+#define SD_SIG_MAX 16u
+#define SD_SIG_MS 60000u
+static void sd_slower(int rc)
 {
-    if (++sd.stepped < 2 || sd.step + 1u >= SD_NBAUDS)
+    if (rc != SD_E_CRC) {
+        sd.stepped = 0;
+        return;
+    }
+    const uint32_t now = plat_ms();
+    if (!sd.sig_n || now - sd.sig_t0 > SD_SIG_MS)
+        sd.sig_t0 = now, sd.sig_n = 0;
+    sd.sig_n++;
+    if ((++sd.stepped < 2 && sd.sig_n < SD_SIG_MAX) || sd.step + 1u >= SD_NBAUDS)
         return;
     sd.stepped = 0;
+    sd.sig_n = 0;
     sd.step++;
 }
 
+static uint32_t sd_ses_t0;
 static void sd_begin(void)
 {
+    sd_ses_t0 = plat_ms();
     sd_bus_release();                      /* a stream left open: closed */
     lcd_sync();                            /* the panel's DMA done, CS high: SPI1 is free */
     fm1_sd_open(SD_BAUDS[sd.step]);
 }
 
-static void sd_end(void) { fm1_sd_close(lcd_baud_run); }   /* (the panel's clock: lcd.c) */
+static void sd_end(void)
+{
+    const uint32_t us = (plat_ms() - sd_ses_t0) * 1000u;
+    fm1_sd_close(lcd_baud_run);            /* (the panel's clock: lcd.c) */
+    if (us > sd.slow_us)
+        sd.slow_us = us, sd.slow_ms = plat_ms();
+}
 
 static int sd_init(void)                   /* the card from power-on (or any state) to ready, at 400 kHz */
 {
@@ -382,6 +425,19 @@ static int sd_init(void)                   /* the card from power-on (or any sta
         return SD_E_INIT;
     if (sd_cmd(59u, 1u))                   /* CRCs on */
         return SD_E_INIT;
+    /* High Speed (CMD6, function group 1 = 1): the card's data out on SCK's rising edge, a whole period for it to
+     * reach SPI1 instead of half. On the user's m-card (2026-12-10): 20 MHz clean under load, 0 CRC errors, where
+     * default speed fell from 12 to 10 MHz and let one wrong block through. A card that doesn't offer it, or
+     * refuses, stays at default speed (sd.hs 0); sd_tune finds the clock either way */
+    sd.hs = 0;
+    if (sd.ver == 2) {
+        static uint8_t st[64];
+        if (!sd_cmd(6u, 0x00FFFFF1u) && !sd_data_in(st, 64u, 0) && (st[13] & 2u) &&
+            !sd_cmd(6u, 0x80FFFFF1u) && !sd_data_in(st, 64u, 0) && (st[16] & 0x0Fu) == 1u)
+            sd.hs = 1;
+        for (i = 0; i < 8; i++)
+            fm1_sd_xfer(0xFFu);
+    }
     if (sd_cmd(9u, 0) || sd_data_in(o, 16u, 0))
         return SD_E_INIT;
     if (o[0] >> 6 == 1u)                   /* CSD 2.0: (C_SIZE + 1) x 512 KiB */
@@ -436,7 +492,7 @@ static int sd_probe(int dma)
 static int sd_tune(void)
 {
     int rc;
-    for (sd.step = 0; sd.step < SD_NBAUDS; sd.step++) {
+    for (sd.step = SD_STEP0; sd.step < SD_NBAUDS; sd.step++) {
         if (sd.step && (rc = sd_init()) != 0)
             return rc;
         fm1_sd_baud(SD_BAUDS[sd.step]);
@@ -477,9 +533,9 @@ static int sd_card_start(void)
 
 /* after a failed transfer: the card started again (it may still be sending or waiting for data it was asked for),
  * at the clock it ran at, one step down after a second failure in a row */
-static void sd_recover(void)
+static void sd_recover(int rc)
 {
-    sd_slower();
+    sd_slower(rc);
     if (!sd_init())
         fm1_sd_baud(SD_BAUDS[sd.step]);
 }
@@ -500,9 +556,12 @@ static void sd_recover(void)
 #include "sd_ahead.h"                      /* an app's read read ahead in SPI1's interrupt (fm1.toml sd_read_ahead) */
 #else
 #define sd_ahead_on() 0
-static void sd_ahead_begin(uint32_t limit) { (void)limit; }
-static void sd_ahead_end(void) {}
-static int sd_ahead_take(uint8_t *p) { (void)p; return SD_E_STATE; }
+static void sd_ahead_begin(uint32_t limit, uint32_t tag) { (void)limit; (void)tag; }
+static int sd_ahead_end(void) { return 0; }
+static int sd_ahead_take(uint8_t *p, uint32_t *tag, int keep) { (void)p; (void)tag; (void)keep; return SD_E_STATE; }
+static int sd_ahead_stuck(void) { return 0; }
+static uint32_t sd_ahead_kept(void) { return 0; }
+static void sd_ahead_drop(void) {}
 #endif
 static int sd_stream_mode(void) { return sds.mode; }
 static uint32_t sd_rs_next(void) { return sds.next; }
@@ -529,7 +588,7 @@ static int sd_stream_close(void)
         sds.dma = 0;
         if (sd_stop_bad(sd_cmd(12u, 0))) {  /* not stopped for sure: started again before the bus goes back */
             rc = SD_E_READ;
-            sd_recover();
+            sd_recover(rc);
         } else if (!sd_ready(500u))
             rc = SD_E_TIMEOUT;
     } else {
@@ -592,8 +651,13 @@ static void sd_bus_release(void)           /* sd_begin; main_fm1.c before an upd
 }
 static void sd_bus_lend(void)              /* the LCD (lcd_sync): ended, an app's write parked */
 {
-    if (sd_streams)
+    if (sd_streams) {
+        const uint32_t t0 = plat_ms();
         sd_streams(1);
+        const uint32_t us = (plat_ms() - t0) * 1000u;
+        if (us > sd.lend_us)
+            sd.lend_us = us, sd.lend_ms = plat_ms();
+    }
 }
 
 static int sd_rs_open(uint32_t lba)        /* a read from lba on (only with DMA: else SD_E_STATE) */
@@ -621,7 +685,7 @@ static int sd_rs_start(uint8_t *p)         /* the next block's start token, then
         if (plat_ms() - t0 > 250u || sd_late())
             return sd_stream_fail(SD_E_TIMEOUT);
     if (t != 0xFEu)
-        return sd_stream_fail(SD_E_READ);
+        return sd_stream_fail(sd_token(t));
     sds.p = p;
     fm1_sd_rx_start(p, 512u);
     sds.dma = 1;
@@ -760,7 +824,7 @@ int plat_sd_read(uint32_t lba, void *buf, uint32_t n)
             break;
         }
         sd.retries++;
-        sd_recover();
+        sd_recover(rc);
     }
     if (rc && !t)
         rc = SD_E_TIMEOUT;                 /* (no time left to try at all) */
@@ -790,7 +854,7 @@ int plat_sd_write(uint32_t lba, const void *buf, uint32_t n)
             break;
         }
         sd.retries++;
-        sd_recover();
+        sd_recover(rc);
     }
     if (rc && !t)
         rc = SD_E_TIMEOUT;                 /* (no time left to try at all) */
@@ -822,6 +886,16 @@ static void sd_unpark(void)                /* a parked write's session again (th
     fm1_sd_select(1);
 }
 
+/* An app's write is ended when the LCD borrows the bus, as a read is (stop token, busy waited for); the next
+ * plat_sd_write_next opens another at sds.wnext. Parking it instead (CS let go with the CMD25 still open, the session
+ * taken up again after the LCD's transfer) saves a stop and a CMD25 a redraw, but an m-card's card took it as the
+ * end of the transaction: its next block refused, every open after refused until a new start (fm1-base#109, by
+ * jvitkauskas). SPI mode holds CS for the whole transaction, busy aside. FM1B_SD_PARK 1 parks, for a card known to
+ * take it. */
+#ifndef FM1B_SD_PARK
+#define FM1B_SD_PARK 0
+#endif
+
 static void sd_streams_end(int lend)       /* sd_bus_release (lend 0), sd_bus_lend (1) */
 {
     int w, rc;
@@ -830,7 +904,7 @@ static void sd_streams_end(int lend)       /* sd_bus_release (lend 0), sd_bus_le
             return;
         sd_unpark();
     }
-    if (lend && sds.mode == SDS_WRITE && sda.mode == SDS_WRITE && !sds.dma && !sds.wabort &&
+    if (FM1B_SD_PARK && lend && sds.mode == SDS_WRITE && sda.mode == SDS_WRITE && !sds.dma && !sds.wabort &&
         (!sds.busy || sd_ready(SD_BUSY_MS))) {   /* (a busy card selected between the LCD's transfers would hold its
                                                   * DO, the panel's D/C, low against it) */
         sds.busy = 0;
@@ -853,17 +927,22 @@ static int sd_app_open(void)               /* the app's stream open (again) on t
     if (sda.mode == SDS_WRITE) {
         rc = sd_ws_open(sds.wnext);
     } else {
+        const uint32_t kept = sd_ahead_kept(), at = sda.next + kept;   /* (after the blocks read ahead and kept) */
+        if ((sda.planned && kept >= sda.left) || at >= sd.sectors) {
+            sd_due = old;
+            return 0;                      /* (all the run's blocks in the slots: nothing more to read) */
+        }
         sd_bus_release();
         sd_begin();
-        if (sd_cmd(18u, sd.hc ? sda.next : sda.next << 9)) {
+        if (sd_cmd(18u, sd.hc ? at : at << 9)) {
             sd_end();
             rc = SD_E_READ;
         } else {
             sds.mode = SDS_READ;
             sd_streams = sd_streams_end;
-            sds.next = sda.next;
+            sds.next = at;
             sds.dma = 0;
-            sd_ahead_begin(sda.planned ? sda.left : sd.sectors - sda.next);
+            sd_ahead_begin(sda.planned ? sda.left - kept : sd.sectors - at, 0u);
         }
     }
     sd_due = old;
@@ -873,6 +952,7 @@ static int sd_app_open(void)               /* the app's stream open (again) on t
 static int sd_app_fail(int rc)             /* the app's stream over (the card's side ended already): rc */
 {
     sd_bus_release();
+    sd_ahead_drop();
     sda.mode = SDS_NONE;
     return rc;
 }
@@ -886,6 +966,7 @@ int plat_sd_read_open(uint32_t sector, uint32_t n)
     if (sector >= sd.sectors || n > sd.sectors - sector)
         return SD_E_RANGE;
     sda.mode = SDS_READ;
+    sd_ahead_drop();                       /* (plat_sd_close stopped any run: what it read ahead is another place's) */
     sda.next = sector;
     sda.planned = n != 0;
     sda.left = n;
@@ -912,16 +993,17 @@ static int sd_app_bad(int rc)              /* an app's read: its block damaged o
 {
     sda.waiting = 0;
     sd.retries++;
-    sd_slower();
+    sd_slower(rc);
     sd_bus_release();
     return rc;
 }
 
 static int sd_ahead_next(uint8_t *p, uint32_t t0, uint32_t wait_us)   /* plat_sd_read_next, read ahead */
 {
+    uint32_t sda_tag_;
     int rc;
     do {
-        rc = sd_ahead_take(p);
+        rc = sd_ahead_take(p, &sda_tag_, 0);
         if (!rc)
             return sd_app_got();
         if (rc == SD_E_CRC)
@@ -930,8 +1012,10 @@ static int sd_ahead_next(uint8_t *p, uint32_t t0, uint32_t wait_us)   /* plat_sd
             return plat_ms() - sda.t0 >= SD_SILENT_MS ? sd_app_fail(SD_E_TIMEOUT) : sd_app_bad(SD_E_READ);
         SD_AHEAD_WAIT();
     } while (SD_TICKS() - t0 < wait_us * SD_TICKS_PER_US);
-    if (plat_ms() - sda.t0 >= SD_SILENT_MS + 20u)   /* (the engine itself silent) */
+    if (sd_ahead_stuck()) {                /* (the engine itself silent) */
+        sd.why[SD_WHY_SILENT]++;
         return sd_app_fail(SD_E_TIMEOUT);
+    }
     return SD_E_BUSY;
 }
 
@@ -961,10 +1045,11 @@ int plat_sd_read_next(void *buf, uint32_t wait_us)
             return rc ? sd_app_bad(rc) : sd_app_got();
         }
         if (t != 0xFFu)                    /* an error token */
-            return sd_app_bad(SD_E_READ);
+            return sd_app_bad(sd_token(t));
     } while (SD_TICKS() - t0 < wait_us * SD_TICKS_PER_US);
     if (plat_ms() - sda.t0 >= SD_SILENT_MS) {
         sda.waiting = 0;
+        sd.why[SD_WHY_SILENT]++;
         return sd_app_fail(SD_E_TIMEOUT);
     }
     return SD_E_BUSY;
@@ -1027,6 +1112,7 @@ int plat_sd_close(void)
         rc = sd_stream_close();
     else if (mode == SDS_WRITE && sds.werr)
         rc = sd_ws_err();
+    sd_ahead_drop();
     return rc;
 }
 
@@ -1043,7 +1129,7 @@ static int sd_card_check(void)
     sd_begin();
     ok = !sd_cmd(13u, 0) && !fm1_sd_xfer(0xFFu);
     if (!ok) {
-        sd_recover();
+        sd_recover(SD_E_READ);
         ok = !sd_cmd(13u, 0) && !fm1_sd_xfer(0xFFu);
     }
     sd_end();
@@ -1053,15 +1139,145 @@ static int sd_card_check(void)
     return ok;
 }
 
+#if FM1B_SD_PROF
+/* A test build's bench (plat_sd_bench): k blocks from lba by one CMD18, each into sd_blk, every phase timed in
+ * fm1_ticks (24 a us) into o[]: 0 the first block's wait (the card's access), 1 the waits for the blocks after it,
+ * 2 the DMAs with their CRC bytes, 3 the CRC16 by table, 4 the stop (CMD12 and its busy), 5 blocks, 6 0xFF bytes
+ * polled between blocks, 7 the command, 9 (hw 2) the blocks one DMA didn't hold whole. Measured on the user's
+ * m-card at 20 MHz (2026-12-10): a block's DMA 275 us (205 at the clock: SPI1's DMA leaves gaps), its CRC16 25-40 us,
+ * the wait between blocks one byte, the first block's 0.15-0.3 ms (random places 0.1 ms more); under a song's render a
+ * block took 400-550 us, and one DMA for 16 blocks gave 1364 KB/s against 865. The chip's CRC unit (0x13500) gave
+ * other sums than CRC-16/XMODEM and saved ~7 us a block: not used */
+/* hw 2: one DMA for every block after the first token (data, CRC, the gap and token after it: SDB_SLACK bytes a block
+ * allowed), the blocks found in it afterwards; o[9] the blocks it didn't hold whole (a gap longer) */
+#define SDB_SLACK 8u
+#define SDB_K 16u
+static uint8_t sdb_big[SDB_K * (514u + SDB_SLACK)] __attribute__((aligned(4)));
+static int sdb_multi(uint32_t k, uint32_t *o)
+{
+    const uint32_t len = k * (514u + SDB_SLACK);
+    uint32_t t = fm1_ticks(), at = 0, b, i;
+    if (fm1_sd_rx(sdb_big, len))
+        return SD_E_TIMEOUT;
+    uint32_t t2 = fm1_ticks();
+    o[2] += t2 - t;
+    for (b = 0; b < k; b++) {
+        if (b) {                                       /* the gap, then the next start token */
+            for (i = 0; at < len && sdb_big[at] == 0xFFu; at++, i++)
+                ;
+            o[6] += i;
+            if (at >= len || sdb_big[at] != 0xFEu)
+                break;
+            at++;
+        }
+        if (at + 514u > len)
+            break;
+        const uint32_t c = (uint32_t)sdb_big[at + 512u] << 8 | sdb_big[at + 513u];
+        if (c != sd_crc16(sdb_big + at, 512u)) {
+            sd.crc_errors++;
+            o[3] += fm1_ticks() - t2;
+            return SD_E_CRC;
+        }
+        at += 514u;
+        o[5]++;
+    }
+    o[3] += fm1_ticks() - t2;
+    o[9] += k - b;
+    return 0;
+}
+int plat_sd_bench(uint32_t lba, uint32_t k, int hw, uint32_t *o)
+{
+    int rc = 0;
+    uint32_t t, b;
+    if (sd.state != 1 || !sd.dma)
+        return SD_E_STATE;
+    if (lba >= sd.sectors || k > sd.sectors - lba || !k)
+        return SD_E_RANGE;
+    const uint32_t old = sd_budget(SD_CALL_MS);
+    sd_begin();
+    t = fm1_ticks();
+    if (sd_cmd(18u, sd.hc ? lba : lba << 9))
+        rc = SD_E_READ;
+    o[7] += fm1_ticks() - t;
+    if (hw == 2 && !rc) {                              /* (the first token polled, then one DMA) */
+        uint8_t x;
+        uint32_t polls = 0;
+        if (k > SDB_K)
+            k = SDB_K;
+        t = fm1_ticks();
+        while ((x = fm1_sd_xfer(0xFFu)) == 0xFFu && ++polls < 4000000u)
+            ;
+        o[0] += fm1_ticks() - t;
+        rc = x == 0xFEu ? sdb_multi(k, o) : x == 0xFFu ? SD_E_TIMEOUT : sd_token(x);
+        k = 0;                                         /* (the loop below: none) */
+    }
+    for (b = 0; b < k && !rc; b++) {
+        uint8_t x;
+        uint32_t polls = 0;
+        t = fm1_ticks();
+        while ((x = fm1_sd_xfer(0xFFu)) == 0xFFu)
+            if (++polls > 4000000u) {
+                rc = SD_E_TIMEOUT;
+                break;
+            }
+        if (rc)
+            break;
+        o[b ? 1 : 0] += fm1_ticks() - t;
+        if (b)
+            o[6] += polls;
+        if (x != 0xFEu) {
+            rc = sd_token(x);
+            break;
+        }
+        t = fm1_ticks();
+        if (fm1_sd_rx(sd_blk, 512u)) {
+            rc = SD_E_TIMEOUT;
+            break;
+        }
+        uint32_t c = (uint32_t)fm1_sd_xfer(0xFFu) << 8;
+        c |= fm1_sd_xfer(0xFFu);
+        uint32_t t2 = fm1_ticks();
+        o[2] += t2 - t;
+        const uint32_t sw = sd_crc16(sd_blk, 512u);
+        uint32_t t3 = fm1_ticks();
+        o[3] += t3 - t2;
+        if (c != sw) {
+            sd.crc_errors++;
+            rc = SD_E_CRC;
+        }
+        o[5]++;
+    }
+    t = fm1_ticks();
+    if (sd_stop_bad(sd_cmd(12u, 0)) && !rc)
+        rc = SD_E_READ;
+    if (!sd_ready(500u) && !rc)
+        rc = SD_E_TIMEOUT;
+    o[4] += fm1_ticks() - t;
+    if (rc) {
+        sd.retries++;
+        sd_recover(rc);
+    }
+    sd_end();
+    sd_due = old;
+    return rc;
+}
+#endif
+
 uint32_t plat_sd_sectors(void) { return sd.state == 1 ? sd.sectors : 0; }
 
 void plat_sd_info(plat_sd_info_t *i)
 {
     i->sectors = plat_sd_sectors();
     i->khz = sd.state == 1 ? SD_LSB_KHZ / (SD_BAUDS[sd.step] + 1u) : 0;
+    i->hs = sd.hs;
+    i->stops = sd.stops, i->stop_late = sd.stop_late, i->stop_bad = sd.stop_bad, i->stop_raw = sd.stop_raw;
+    i->slow_us = sd.slow_us, i->slow_ms = sd.slow_ms, i->lend_us = sd.lend_us, i->lend_ms = sd.lend_ms;
     i->crc_errors = sd.crc_errors;
     i->retries = sd.retries;
     i->timeouts = fm1_sd_timeouts;
+    for (int k = 0; k < SD_NWHY; k++)
+        i->why[k] = sd.why[k];
+    i->token = sd.token;
     i->hc = sd.hc;
     i->dma = sd.dma;
     i->ver = sd.ver;

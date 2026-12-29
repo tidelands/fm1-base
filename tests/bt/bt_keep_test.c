@@ -7,7 +7,11 @@
  *     encoder, as both cores meet) does nothing and does not encode that frame again; the pending count leaves the frame
  *     in flight out; the frames are encoded one each, in order, once
  *   - a frame kept needs the keep switched on and a free slot; the PCM is copied at once (the caller's buffer is free)
+ *   - a frame that ends on the other core while a job looks for the next one (between its reads of busy and done) is
+ *     not taken again
  *   - the claim's lock: the two cores' flags (Peterson's) let one in at a time, and a core's own flag is released
+ *   - the lock held by a second core that stopped: the first core gives up after BA_LOCK_SPINS turns, encodes nothing and
+ *     leaves no claim; let go in time, it is taken; the second core waits as long as it takes
  *   - the kept PCM is 4-aligned (bt_sbc.c reads it as words)
  *   - the lock's flags, turn, busy and done: a 32-bit word each on a line of its own (BA_LINE 32), a flag written by its core only
  *   - a count misread above BA_KEEP never indexes past the slots */
@@ -56,6 +60,17 @@ static uint32_t test_encode(const int16_t *pcm, uint8_t *out)
     in_flight--;
     return n;
 }
+static volatile uint32_t *held;                     /* a flag the other core lets go after held_for more turns (0: it never does) */
+static uint32_t held_for, syncs;
+static void (*at_second)(void);                     /* what the other core does at the second barrier passed */
+static void test_sync(void)                         /* (every turn of the lock's wait passes here) */
+{
+    if (++syncs == 2u && at_second)
+        at_second();
+    if (held && held_for && !--held_for)
+        *held = 0u, held = 0;
+}
+#define BA_SYNC() test_sync()
 #define BA_CORE() core
 #define BA_ENCODE(pcm, out) test_encode((pcm), (out))
 #include "../../bt/br/bt_keep.c"
@@ -77,7 +92,7 @@ static void fill(void)                              /* tone, tone, silence, tone
 }
 static void fresh(void)                             /* the encoder and the kept state from scratch */
 {
-    bt_sbc_init(&ba_sbc, 44100, 46, 1);
+    bt_sbc_init(&ba_sbc, 44100, 46, 1, 0);
     ba_keep_n = 0;
     ba_keep_done.v = ba_keep_busy.v = 0;
     ba_keep_flag[0].v = ba_keep_flag[1].v = ba_keep_turn.v = 0;
@@ -86,6 +101,8 @@ static void fresh(void)                             /* the encoder and the kept 
     encodes = in_flight = max_in_flight = 0;
     core = 0;
     meanwhile = 0;
+    held = 0;
+    held_for = syncs = 0;
 }
 static int sent_is_want(uint32_t n)
 {
@@ -109,6 +126,14 @@ static void rival(void)                             /* the second core calls a j
     rival_did += (uint32_t)ba_keep_one();
     rival_flag0_after = ba_keep_flag[0].v;
     core = c;
+}
+
+static uint32_t ended_locked;
+static void rival_ends(void)                        /* the second core's frame ends: ba_keep_one's last writes */
+{
+    ended_locked = ba_keep_flag[0].v;
+    ba_keep_done.v = 1u;
+    ba_keep_busy.v = 0u;
 }
 
 int main(void)
@@ -190,6 +215,22 @@ int main(void)
     ba_keep_flush();
     check("  both frames' bytes as the encoder alone, in order", sent_is_want(2) && ba_feed_enc == 0);
 
+    fresh();                                        /* the second core's frame ends between a job's reads of busy and done */
+    ba_keep_on = 1;
+    ba_keep_add(pcm[0]);
+    ba_keep_add(pcm[1]);
+    ba_keep_len[0] = bt_sbc_encode(&ba_sbc, ba_keep_pcm[0], ba_keep_frm[0]);   /* (its frame, encoded there) */
+    ba_keep_busy.v = 1u;
+    syncs = ended_locked = 0;
+    at_second = rival_ends;
+    (void)ba_keep_one();
+    at_second = 0;
+    check("a frame that ends on the other core between a job's two reads (inside the lock) is not taken again",
+          ended_locked == 1u && encodes == 0);
+    check("  a barrier between those reads (three in all: the lock's, this one, the unlock's)", syncs == 3u);
+    ba_keep_flush();
+    check("  both frames' bytes as the encoder alone, in order", sent_is_want(2));
+
     fresh();                                        /* the lock: one core in, the other waits; a core's own flag is released */
     ba_keep_lock(0);
     check("lock: core 0 in, its flag set, the other's not", ba_keep_flag[0].v == 1 && ba_keep_flag[1].v == 0);
@@ -197,6 +238,33 @@ int main(void)
     ba_keep_lock(1);
     ba_keep_unlock(1);
     check("  both released", ba_keep_flag[0].v == 0 && ba_keep_flag[1].v == 0);
+
+    fresh();                                        /* the second core stopped while it held the lock */
+    ba_keep_on = 1;
+    ba_keep_add(pcm[0]);
+    ba_keep_flag[1].v = 1u;
+    syncs = 0;
+    check("lock held by a stopped second core: the first core's job ends, nothing encoded", ba_keep_one() == 0 && encodes == 0);
+    check("  after BA_LOCK_SPINS turns", syncs >= BA_LOCK_SPINS && syncs <= BA_LOCK_SPINS + 4u);
+    check("  its flag let go, the other's left as it was, no claim, the frame still pending",
+          ba_keep_flag[0].v == 0 && ba_keep_flag[1].v == 1u && ba_keep_busy.v == 0 && ba_keep_pending() == 1u);
+    ba_keep_flag[1].v = 0u;
+    ba_keep_flush();
+    check("  the lock let go: the frame's bytes as the encoder alone gives them", sent_is_want(1) && encodes == 1u);
+
+    fresh();                                        /* let go within the limit: taken */
+    ba_keep_flag[1].v = 1u;
+    held = &ba_keep_flag[1].v;
+    held_for = BA_LOCK_SPINS / 2u;
+    check("lock let go within the limit: the first core takes it", ba_keep_lock(0) == 1 && ba_keep_flag[0].v == 1u);
+    ba_keep_unlock(0);
+
+    fresh();                                        /* the second core has no limit */
+    ba_keep_flag[0].v = 1u;
+    held = &ba_keep_flag[0].v;
+    held_for = 4u * BA_LOCK_SPINS;
+    check("the second core waits past the limit and takes it", ba_keep_lock(1) == 1 && ba_keep_flag[1].v == 1u && syncs >= 4u * BA_LOCK_SPINS);
+    ba_keep_unlock(1);
 
     fresh();                                        /* a count misread from the shared RAM (some units do): kept within the slots */
     ba_keep_on = 1;

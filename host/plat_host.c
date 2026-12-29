@@ -69,6 +69,8 @@
  *                                (plat.h), up to that window's end
  *   res 0|1                      (FM1B_RES) the resource region there (1, at start) or not (0: an FM-1 updated
  *                                without it; plat_res 0)
+ *   loop_gap_reset               expect loop_gap (the main loop's longest gap between passes, ms) counts from here; the
+ *                                stalls come from FM1B_HOST_SD_CMD_US, _SD_SECTOR_US and FM1B_HOST_ERASE_US (plat_sd_read)
  *   data_erase OFFSET            plat_data_erase(OFFSET), as an app calls it (expect data_rc: what it returned)
  *   data_write OFFSET HEX        plat_data_write of HEX's bytes (up to 31, e.g. F00F) at OFFSET: as the flash, each
  *                                byte becomes the old AND the new (expect data_rc; -2: no bytes)
@@ -80,6 +82,8 @@
  *   fbdump FILE                  the screen's pixels raw (240 x 240 RGB565, high byte first) into FILE
  *   flash_fail 0|1               every store save fails (1) or works (0); expect store_tries counts the attempts
  *   clock N [MS]                 N MIDI clocks in (F8) over USB, MS apart (default 21: 119 bpm)
+ *   usbdrive FILE | usbdrive out     (usb_drive) a USB drive's image on the port, or pulled out: found 150 ms after the
+ *                                port is a host (plat_drive_select), as a card selected (plat_sd_*); FM1B_USB_IMAGE too
  *   usbh plug NAME [in|out|nomidi] | usbh unplug   (usb_host) a USB-MIDI device on the port while it is a host
  *                                (plat_usb_host): both ways, input or output only, or none; _ in NAME is a space (its
  *                                product string, plat_usb_host_name); connected 150 ms after it is plugged in
@@ -96,6 +100,11 @@
  *   restore FILE                 (FM1B_BACKUP) a backup put back as the device does once SEL answers its question:
  *                                checked whole, every object replaced, everything reloaded; refused while playing
  *                                (STOP FIRST) or when damaged: nothing changes (expect restore_rc: 0, 10 playing)
+ *   backupfails FILE             (FM1B_BACKUP) a backup that must fail (an object the app keeps elsewhere out of reach)
+ *   fput LOCAL PATH, fget PATH FILE, fls PATH N, frm PATH, fmkdir PATH   (FM1B_CARD_FILES) the card's files over USB
+ *                                as tools/fm1_files.py asks for them (device/files.c): a local file to the card (as
+ *                                PATH.part, checked, renamed), the card's file into FILE (out:NAME: the output folder;
+ *                                checked), a folder's entries (fails unless N), a file deleted, folders made
  *   backup_damage FILE           (FM1B_BACKUP) a byte of a backup file changed (at its middle)
  *   sysex HEX..                  a SysEx frame from the computer (F0 .. F7, hex, spaces allowed), as the device takes
  *                                it: to the app (APP_SYSEX: app_sysex gets the bytes between F0 and F7), or dropped (no
@@ -124,8 +133,8 @@
  *                                (expect wifi_state, wifi_step, wifi_fail, wifi_ip_last, wifi_found, wifi_saved, wifi_mode,
  *                                link_peers, link_bpm_x10, link_playing, link_phase_us, peer_peers, peer_bpm_x10, ...)
  * FILE "out:NAME" for backup, restore, backup_damage and mirror: NAME in OUTDIR (fbdump: always there).
- * NAME_host --serve [OUTDIR] (FM1B_MIRROR, FM1B_COMPANION): driven over stdin by a tool, as an FM-1 over USB:
- *   sx HEX      one SysEx message from the host (F0 .. F7, hex): the mirror's requests (cmd 0x50, 0x54), the companion's (0x60..)
+ * NAME_host --serve [OUTDIR] (FM1B_MIRROR, FM1B_COMPANION, FM1B_CARD_FILES): driven over stdin by a tool, as an FM-1 over USB:
+ *   sx HEX      one SysEx message from the host (F0 .. F7, hex): the mirror's requests (cmd 0x50, 0x54), the companion's (0x60..), the card's files (0x70..)
  *   run MS      MS milliseconds of the device; then what it sent meanwhile, a line "sx HEX" a message, and "ok NOW"
  *   shot FILE, fbdump FILE   the screen as a PNG, as raw pixels
  *   expect WHAT VALUE   as in a script: its line, "  ok ..." or "FAIL ..."
@@ -164,6 +173,12 @@
 #endif
 #ifndef FM1B_COMPANION
 #define FM1B_COMPANION 0                        /* fm1.toml companion = true */
+#endif
+#ifndef FM1B_MAPPS
+#define FM1B_MAPPS 0                            /* fm1.toml mapps = true */
+#endif
+#ifndef FM1B_CARD_FILES
+#define FM1B_CARD_FILES 0                       /* fm1.toml card_files = true */
 #endif
 #ifdef __linux__
 #define _GNU_SOURCE                             /* (open_memstream: --serve) */
@@ -205,11 +220,13 @@ static void lcd_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint16_t c)
             fb[j * 240u + i] = sc;
 }
 static uint32_t blits;
+static void host_sd_lend(void);
 static void lcd_blit(uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint16_t *px)
 {
     uint32_t i, j;
     blits++;
     lcd_changes++;
+    host_sd_lend();
     for (j = 0; j < h; j++)
         for (i = 0; i < w; i++)
             if (x + i < 240u && y + j < 240u)
@@ -228,6 +245,7 @@ static void lcd_blit(uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint1
 #ifdef APP_TOUCH
 #include "touch.h"                     /* velocity and pressure from the keys (lib/touch.c) */
 #endif
+#include "batt_volts.h"                  /* the battery's volts and charge (plat_battery_mv) */
 #include "fm1b_config.h"
 static const uint8_t HOST_WHITE_K[16] = PLAT_WHITE_KEYS, HOST_BLACK_K[11] = PLAT_BLACK_KEYS;
 /* "spin": encoder steps exactly as given; an app that accelerates its knobs reads this (#ifdef PLAT_HOST) */
@@ -247,6 +265,47 @@ static int host_env_n(const char *k, int *cache)
     }
     return *cache;
 }
+/* FM1B_HOST_SD_CMD_US / FM1B_HOST_SD_SECTOR_US: a file's read or write (FatFs) costs the main loop that long a call and a
+ * sector, as the FM-1's card does (~1 ms a command, ~0.5 ms a sector at 12 MHz, the screen's lends between); and
+ * FM1B_HOST_ERASE_US a flash sector's erase (~40 ms). The main loop waits it out (sim_stall): its next pass that much
+ * later, the render going on. 0: free (the default) */
+static uint64_t host_stall_us, host_stall_total_us;
+uint32_t plat_host_stall_us(void) { return (uint32_t)host_stall_total_us; }   /* (the modelled time so far: an app's clock) */
+static uint32_t host_stall_cmds, host_stall_secs, host_stall_erases;
+#if defined(__APPLE__) || defined(__linux__)
+#include <execinfo.h>
+#define HOST_TR 64
+static void *host_tr[HOST_TR][10];              /* (FM1B_HOST_STALL_TRACE=1: the pass's calls' stacks, printed with its stall) */
+static int host_tr_n[HOST_TR], host_tr_k;
+#endif
+static void host_stall(uint32_t n, int *cmd_c, const char *cmd_k, int *per_c, const char *per_k)
+{
+#if defined(__APPLE__) || defined(__linux__)
+    {
+        static int tr = -1;
+        if (host_env_n("FM1B_HOST_STALL_TRACE", &tr) > 0 && host_tr_k < HOST_TR) {
+            void *b[10] = {0};
+            backtrace(b, 10);
+            int i;
+            for (i = 0; i < host_tr_k && memcmp(host_tr[i], b, sizeof b); i++)
+                ;
+            if (i == host_tr_k)
+                memcpy(host_tr[host_tr_k++], b, sizeof b);
+            host_tr_n[i]++;
+        }
+    }
+#endif
+    if (per_k) {
+        host_stall_cmds++;
+        host_stall_secs += n;
+    } else
+        host_stall_erases++;
+    const uint64_t us = (uint64_t)host_env_n(cmd_k, cmd_c) + (uint64_t)n * (uint64_t)(per_k ? host_env_n(per_k, per_c) : 0);
+    host_stall_us += us;
+    host_stall_total_us += us;
+}
+static int host_cmd_us = -1, host_sec_us = -1, host_erase_us = -1;
+static void host_stall_erase(void) { host_stall(0, &host_erase_us, "FM1B_HOST_ERASE_US", 0, 0); }
 static int host_busy_n = -1, host_bta_n = -1, host_busy_left;
 static uint32_t host_bta_jobs;
 
@@ -339,7 +398,7 @@ int32_t plat_enc(int role)
     return v;
 }
 uint32_t plat_master(void) { return mirror_in_master(master); }
-#ifdef __EMSCRIPTEN__
+#ifdef PLAT_WEB                        /* (the browser emulator and the .rfm1, both zig cc's wasm32-wasi) */
 int plat_battery(void) { return -1; }  /* the browser emulator has no battery: not read, so none is shown */
 #ifdef APP_BATTERY_RAW
 int32_t plat_battery_raw(void) { return 0; }     /* (not read, as a device's before its first reading) */
@@ -351,8 +410,18 @@ int32_t plat_battery_raw(void) { return 620; }   /* (full: over the third bar's 
 #endif
 #endif
 #ifdef APP_BATTERY_RAW
-int plat_battery_charging(void) { return 0; }   /* (the host and the emulator: on the cell) */
+int plat_battery_charging(void) { return -1; }   /* (the host and the emulator: not available, as on the device) */
+int32_t plat_battery_mv(void) { return batt_mv(plat_battery_raw()); }
 #endif
+static uint32_t host_bl = PLAT_BACKLIGHT_FULL;   /* plat_backlight's level (expect backlight) */
+void plat_backlight(uint32_t level)
+{
+#if !FM1B_BACKLIGHT
+    return;                                      /* (fm1.toml backlight off: always full, as on the FM-1) */
+#endif
+    host_bl = level > PLAT_BACKLIGHT_FULL ? PLAT_BACKLIGHT_FULL : level < PLAT_BACKLIGHT_MIN ? PLAT_BACKLIGHT_MIN : level;
+}
+uint32_t plat_backlight_level(void) { return host_bl; }
 #ifdef APP_DIM_LEVELS
 static uint32_t dim_ns_app, dim_glow;   /* plat_dim_ns's pulse (0: the glow's); the glow plat_lights last got */
 void plat_dim_ns(uint32_t ns)           /* clamped as the FM-1's scan takes it: 500 .. 4,000 */
@@ -449,8 +518,17 @@ uint32_t plat_midi_out_link(void) { return usb_links; }
 #endif
 #define USBH_CONNECT_MS 150u
 #define TO_USBH_SIM (1u << 5)                  /* (the out log's tag: sent to the host's device, not to a computer) */
+#ifndef FM1B_USB_DRIVE
+#define FM1B_USB_DRIVE 0
+#endif
+#if FM1B_USB_DRIVE
+static int host_usb_in(void);                  /* a USB drive's image on the port ("usb FILE", FM1B_USB_IMAGE) */
+#else
+static int host_usb_in(void) { return 0; }
+#endif
 static struct {
     uint8_t want, on, plugged, midi_in, midi_out, conn, msg, lost, said;
+    uint8_t drive;                              /* the session is a USB drive's */
     uint8_t raw;                                /* plat_usb_host_raw: the device's packets to plat_usb_host_rx, unfiltered */
     uint32_t t_plug, in, out, clocks, sysex;
     uint32_t raw_q[64], raw_w, raw_r;
@@ -460,13 +538,23 @@ static void usbh_step(void)                     /* the mode and the connection, 
 {
     if (uhs.want != uhs.on) {
         uhs.on = uhs.want;
-        uhs.conn = 0;
+        uhs.conn = uhs.drive = 0;
         uhs.lost = 1;                           /* (the session before: the computer's, or the device's) */
         uhs.msg = uhs.on ? USBH_MSG_ON : USBH_MSG_OFF;
         uhs.t_plug = now_ms;
         uhs.said = 0;
         if (!uhs.on)
             usb_links++;                        /* (a computer again) */
+    }
+    if (uhs.conn && uhs.drive && !host_usb_in()) {   /* the drive pulled out */
+        uhs.conn = uhs.drive = 0;
+        uhs.lost = 1;
+        uhs.msg = USBH_MSG_LOST;
+    }
+    if (uhs.on && !uhs.plugged && host_usb_in() && !uhs.conn && now_ms - uhs.t_plug >= USBH_CONNECT_MS) {
+        uhs.conn = uhs.drive = 1;               /* a USB drive found (when no MIDI device is plugged in) */
+        uhs.msg = USBH_MSG_DRIVE;
+        uhs.said = 1;
     }
     if (uhs.on && uhs.plugged && !uhs.conn && !uhs.said && now_ms - uhs.t_plug >= USBH_CONNECT_MS) {
         uhs.said = 1;
@@ -481,7 +569,7 @@ static void usbh_step(void)                     /* the mode and the connection, 
 }
 static void usbh_reboot(void)                   /* the script's reboot: the port a device again, what is plugged in stays */
 {
-    uhs.want = uhs.on = uhs.conn = uhs.lost = uhs.said = 0;
+    uhs.want = uhs.on = uhs.conn = uhs.lost = uhs.said = uhs.drive = 0;
     uhs.msg = USBH_MSG_NONE;
     uhs.t_plug = now_ms;
 }
@@ -490,7 +578,7 @@ static int usbh_port(void)                      /* the port is a host */
     usbh_step();
     return uhs.on;
 }
-static uint32_t usbh_to_usb(void) { return !usbh_port() || (uhs.conn && uhs.midi_out) ? TO_USB : 0u; }
+static uint32_t usbh_to_usb(void) { return !usbh_port() || (uhs.conn && !uhs.drive && uhs.midi_out) ? TO_USB : 0u; }
 void plat_usb_host(int on) { uhs.want = (uint8_t)(FM1B_USB_HOST && on); }
 int plat_usb_host_state(void)
 {
@@ -620,7 +708,8 @@ static int usbh_expect(const char *what, int *got)    /* the model's state for e
 }
 uint32_t plat_midi_ago(int port, int out)
 {
-    return port < 0 || port >= NPORTS || !midi_t[port][!!out] ? 0xFFFFFFFFu : plat_ms() - midi_t[port][!!out];
+    uint32_t t = port < 0 || port >= NPORTS ? 0 : midi_t[port][!!out], ago = plat_ms() - t;
+    return !t ? 0xFFFFFFFFu : (int32_t)ago < 0 ? 0 : ago;    /* (| 1u: the stamp can be 1 ms ahead) */
 }
 static uint32_t midi_in_from;
 uint32_t plat_midi_in_from(void) { return midi_in_from; }
@@ -798,6 +887,32 @@ uint32_t plat_ble_device_flags(void) { return 0; }
 int plat_ble_rpa_resolve(const uint8_t irk[16], const uint8_t addr[6]) { (void)irk, (void)addr; return 0; }
 #else
 static void bdev_report(void) {}
+#endif
+/* the device's settings service (plat.h APP_BLE_AUX): the stand-in has one once READY; writes counted and the last
+ * kept (host tests: "expect aux_writes N") */
+#ifdef APP_BLE_AUX
+static uint16_t baux_want;
+static uint32_t baux_writes;
+static uint8_t baux_last[256];
+static uint32_t baux_last_n;
+void plat_ble_aux_want(uint16_t uuid16) { baux_want = uuid16; }
+int plat_ble_aux_ready(void) { return baux_want && bdev_state == BLE_DEV_READY; }
+int plat_ble_aux_write(const uint8_t *d, uint32_t n)
+{
+    if (!plat_ble_aux_ready() || n > sizeof baux_last)
+        return -1;
+    memcpy(baux_last, d, n);
+    baux_last_n = n;
+    baux_writes++;
+    return 0;
+}
+int plat_ble_aux_svc(int i, uint8_t uuid[16], int *len)
+{
+    if (i != 0 || !plat_ble_aux_ready())
+        return 0;
+    uuid[0] = (uint8_t)baux_want, uuid[1] = (uint8_t)(baux_want >> 8), *len = 2;
+    return 1;
+}
 #endif
 void plat_ble_enable(int on)
 {
@@ -1213,9 +1328,14 @@ int plat_boot_read(uint32_t off, void *dst, uint32_t n)   /* (no boot area on th
     return -1;
 }
 uint32_t plat_flash_held(void) { return 0; }   /* (no erase holds anything here) */
+void plat_erase_gap(void (*fn)(void)) { (void)fn; }   /* (an erase here takes no time) */
+static void host_stall_erase(void);
+int plat_data_erase_begin(uint32_t off) { return plat_data_erase(off) ? -1 : 0; }
+int plat_data_erase_more(void) { return 0; }
 int plat_data_erase(uint32_t off)
 {
     data_init();
+    host_stall_erase();
     if ((off & 0xFFFu) || !PLAT_DATA_OK(off, 0x1000u) || DATA_STORE_HIT(off, 0x1000u))
         return -1;
     memset(&data_area[off - DATA_BASE], 0xFF, 0x1000u);
@@ -1262,7 +1382,10 @@ static uint8_t hsx_streaming, hsx_scut;          /* a stream begun (plat_sysex_b
 static uint32_t hsx_sk;                          /* the stream's bytes not yet in a packet (0..3) */
 uint32_t plat_sysex_room(void) { return hsx_session && !hsx_streaming ? (HSX_RING - hsx_q) * 3u : 0u; }
 uint32_t plat_sysex_queued(void) { return hsx_q * 3u; }
+static uint8_t hsx_taken;                        /* plat_sysex_take, in the frame being read (hsx_in; the emulator's web_sx_in) */
+void plat_sysex_take(void) { hsx_taken = 1; }
 uint32_t plat_usb_session(void) { return hsx_session; }
+int plat_usb_alive(void) { return hsx_session != 0u; }   /* (the script's usb unplug: no computer on the bus) */
 static void hsx_ms(void)                        /* one millisecond of USB: the computer reads */
 {
     if (!hsx_stalled)
@@ -1554,6 +1677,8 @@ int plat_host_read(uint32_t addr, uint8_t *dst, uint32_t n) { (void)addr, (void)
 void plat_host_patience(uint32_t try_ms, uint32_t total_ms) { (void)try_ms, (void)total_ms; }
 static int uac_full;                            /* plat_usb_audio_full: the render at full level, MASTER after it */
 void plat_usb_audio_full(int on) { uac_full = on != 0; }
+static int uac_two;                             /* plat_usb_audio_stereo */
+void plat_usb_audio_stereo(int on) { uac_two = on != 0; }
 /* USB audio (the script's usb_rec, usb_play): what a computer records from the FM-1 and plays through it, as files */
 #ifndef FM1B_UAC
 #define FM1B_UAC 1                                  /* (device/unity.c's defaults; tools/build.py passes fm1.toml's) */
@@ -1839,9 +1964,44 @@ static int host_sd_state;
 static uint32_t host_sd_n;
 static uint8_t host_sd_out;                     /* "sd out": taken out while started */
 static uint32_t host_sd_reads, host_sd_writes;  /* blocks, since the start (expect sd_reads, sd_writes) */
+#ifdef PLAT_WEB
+static uint8_t *web_sd;                         /* the browser's card: a FAT volume in memory (emu_web.c web_card_new) */
+static uint32_t web_sd_n;
+#endif
+#if FM1B_USB_DRIVE
+/* a USB drive (fm1.toml usb_drive; plat_drive_*): its image is the card while it is selected and found */
+static char host_usb_path[1024];
+static uint8_t host_drive;                      /* PLAT_DRIVE_* */
+static const char *host_usb_src(void)
+{
+    const char *p = host_usb_path[0] ? host_usb_path : getenv("FM1B_USB_IMAGE");
+    return p && *p && strcmp(p, "-") ? p : 0;
+}
+static int host_usb_in(void) { return host_usb_src() != 0; }
+void plat_sd_stop(void);
+void plat_drive_select(int drive)
+{
+    drive = drive == PLAT_DRIVE_USB;
+    if (drive == host_drive)
+        return;
+    plat_sd_stop();
+    host_drive = (uint8_t)drive;
+    plat_usb_host(drive);
+}
+int plat_drive(void) { return host_drive; }
+int plat_drive_usb(void)
+{
+    usbh_step();
+    return uhs.conn && uhs.drive;
+}
+#endif
 static int sd_card_start(void)
 {
     const char *p = host_sd_path[0] ? host_sd_path : getenv("FM1B_SD_IMAGE");
+#if FM1B_USB_DRIVE
+    if (host_drive)
+        p = plat_drive_usb() ? host_usb_src() : 0;
+#endif
     if (host_sd)
         fclose(host_sd);
     host_sd = 0;
@@ -1854,6 +2014,7 @@ static int sd_card_start(void)
     }
 #else
     (void)p;
+    host_sd_n = web_sd ? web_sd_n : 0;
 #endif
     host_sd_state = host_sd_n ? 1 : SD_E_NOCARD;
     return host_sd_n ? 0 : SD_E_NOCARD;
@@ -1866,12 +2027,23 @@ static void sd_card_stop(void)
     host_sd_n = 0;
     host_sd_state = 0;
 }
-int plat_sd_state(void) { return host_sd_state; }
+int plat_sd_state(void)
+{
+#if FM1B_USB_DRIVE
+    if (host_drive && host_sd_state == 1 && !plat_drive_usb())
+        host_sd_state = SD_E_NOCARD;            /* (the drive's session gone: as the device's) */
+#endif
+    return host_sd_state;
+}
 static int sd_card_check(void)                  /* still there? ("sd out": taken for lost, as the device's) */
 {
     if (host_sd_state != 1)
         return 0;
+#ifdef PLAT_WEB
+    if (host_sd_out || !web_sd) {
+#else
     if (host_sd_out || !host_sd) {
+#endif
         host_sd_state = SD_E_NOCARD;
         return 0;
     }
@@ -1884,10 +2056,29 @@ static int host_sd_io(uint32_t lba, void *buf, uint32_t n, int write)
         return SD_E_STATE;
     if (lba >= host_sd_n || n > host_sd_n - lba)
         return SD_E_RANGE;
+#ifdef PLAT_WEB
+    if (host_sd_out || !web_sd)
+        return SD_E_TIMEOUT;
+#else
     if (host_sd_out || !host_sd)
         return SD_E_TIMEOUT;
+#endif
+#if FM1B_USB_DRIVE
+    if (host_drive && !plat_drive_usb()) {      /* the drive pulled out: lost, as the device's */
+        host_sd_state = SD_E_NOCARD;
+        return SD_E_TIMEOUT;
+    }
+#endif
     if (!n)
         return 0;
+#ifdef PLAT_WEB
+    *(write ? &host_sd_writes : &host_sd_reads) += n;
+    if (write)
+        memcpy(web_sd + (size_t)lba * 512u, buf, (size_t)n * 512u);
+    else
+        memcpy(buf, web_sd + (size_t)lba * 512u, (size_t)n * 512u);
+    return 0;
+#endif
     fseek(host_sd, (long)lba * 512, SEEK_SET);
     *(write ? &host_sd_writes : &host_sd_reads) += n;
     if (write) {
@@ -1897,8 +2088,84 @@ static int host_sd_io(uint32_t lba, void *buf, uint32_t n, int write)
         return SD_E_READ;
     return 0;
 }
-int plat_sd_read(uint32_t lba, void *buf, uint32_t n) { return host_sd_io(lba, buf, n, 0); }
-int plat_sd_write(uint32_t lba, const void *buf, uint32_t n) { return host_sd_io(lba, (void *)buf, n, 1); }
+/* The USB drive's costs, as the FM-1's (device/usbdisk.c on felucca-bsp's bulk-only transport, its bench of
+ * 2026-12-11: a card reader at USB full speed): a command 600 us before its data (the CBW, the first packet, the CSW),
+ * a block 500 us, the main loop held throughout (the screen gets nothing in between, unlike the m-card's); a stream
+ * asks USB_CHUNK blocks a command and, ended early (closed, another opened, any other card call), reads what that
+ * command still owes. On by default while the drive is the card: FM1B_HOST_USB_CMD_US, FM1B_HOST_USB_BLOCK_US other
+ * figures, FM1B_HOST_USB_TIMING=0 none, =2 the m-card too (a card scenario as if on the drive) */
+static uint8_t host_sda;                        /* 1 a read, 2 a write */
+static uint32_t host_sda_next, host_sda_end;
+static uint32_t host_sda_k;
+#if FM1B_USB_DRIVE
+#define USB_CHUNK 16u                           /* (usbdisk.c UD_CHUNK) */
+static int host_usb_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("FM1B_HOST_USB_TIMING");
+        on = !v ? 1 : atoi(v);
+    }
+    return on && (host_drive || on == 2) && host_sd_state == 1;   /* (2: the m-card timed as the drive, for any
+                                                                 * card scenario) */
+}
+static void host_usb_cost(uint32_t cmds, uint32_t blocks)
+{
+    static int cmd_us = -1, blk_us = -1;
+    const char *v;
+    if (cmd_us < 0)
+        cmd_us = (v = getenv("FM1B_HOST_USB_CMD_US")) ? atoi(v) : 600;
+    if (blk_us < 0)
+        blk_us = (v = getenv("FM1B_HOST_USB_BLOCK_US")) ? atoi(v) : 500;
+    const uint64_t us = (uint64_t)cmds * (uint64_t)cmd_us + (uint64_t)blocks * (uint64_t)blk_us;
+    host_stall_cmds += cmds;
+    host_stall_secs += blocks;
+    host_stall_us += us;
+    host_stall_total_us += us;
+}
+static uint64_t host_usb_due;                   /* (us: the open command's first block due; 0 none asked yet) */
+static void host_usb_drain(void)                /* a read stream ended early: its command's blocks still owed */
+{
+    if (host_usb_due && host_sda == 1 && host_usb_on()) {   /* (a command asked for, none of its blocks taken yet: all
+                                                            * of them still come) */
+        uint32_t owed = host_sda_end - host_sda_next < USB_CHUNK ? host_sda_end - host_sda_next : USB_CHUNK;
+        host_usb_cost(1, owed);
+    }
+    host_usb_due = 0;
+    if (host_sda == 1 && host_usb_on() && host_sda_k % USB_CHUNK) {
+        uint32_t owed = USB_CHUNK - host_sda_k % USB_CHUNK;
+        if (owed > host_sda_end - host_sda_next)
+            owed = host_sda_end - host_sda_next;
+        host_usb_cost(0, owed);
+    }
+}
+#endif
+int plat_sd_read(uint32_t lba, void *buf, uint32_t n)
+{
+#if FM1B_USB_DRIVE
+    if (host_usb_on()) {                        /* (128 blocks a READ(10), usbdisk.c ud_io; a stream ended first) */
+        host_usb_drain();
+        host_sda = 0;
+        host_usb_cost((n + 127u) / 128u, n);
+        return host_sd_io(lba, buf, n, 0);
+    }
+#endif
+    host_stall(n, &host_cmd_us, "FM1B_HOST_SD_CMD_US", &host_sec_us, "FM1B_HOST_SD_SECTOR_US");
+    return host_sd_io(lba, buf, n, 0);
+}
+int plat_sd_write(uint32_t lba, const void *buf, uint32_t n)
+{
+#if FM1B_USB_DRIVE
+    if (host_usb_on()) {
+        host_usb_drain();
+        host_sda = 0;
+        host_usb_cost((n + 127u) / 128u, n);
+        return host_sd_io(lba, (void *)buf, n, 1);
+    }
+#endif
+    host_stall(n, &host_cmd_us, "FM1B_HOST_SD_CMD_US", &host_sec_us, "FM1B_HOST_SD_SECTOR_US");
+    return host_sd_io(lba, (void *)buf, n, 1);
+}
 void plat_sd_info(plat_sd_info_t *i)
 {
     memset(i, 0, sizeof *i);
@@ -1909,14 +2176,33 @@ void plat_sd_info(plat_sd_info_t *i)
     i->ver = 2;
 }
 /* an app's streams (plat_sd_read_open ...): plain sector calls, never busy */
-static uint8_t host_sda;                        /* 1 a read, 2 a write */
-static uint32_t host_sda_next, host_sda_end;
-int plat_sd_close(void) { host_sda = 0; return 0; }
+int plat_sd_close(void)
+{
+#if FM1B_USB_DRIVE
+    host_usb_drain();
+#endif
+    host_sda = 0;
+    return 0;
+}
+static uint64_t host_sda_t0;                    /* (the read's open, in us; its blocks since: FM1B_HOST_SD_OPEN_US) */
+/* FM1B_HOST_SD_LEND=1: the screen ends an app's read stream each blit, as the device's does (sd.c sd_bus_lend); the
+ * device opens it again at the next call, so here its next block waits the open's time again */
+static void host_sd_lend(void)
+{
+    static int on = -1;
+    if (host_sda == 1 && host_env_n("FM1B_HOST_SD_LEND", &on) > 0) {
+        host_sda_t0 = (uint64_t)now_ms * 1000u;
+        host_sda_k = 0;
+    }
+}
 #if FM1B_SD_AHEAD
-void plat_sd_ahead(uint32_t *c) { c[0] = c[1] = c[2] = c[3] = 0; }   /* (no interrupt here: nothing read ahead) */
+void plat_sd_ahead(uint32_t *c) { c[0] = c[1] = c[2] = c[3] = c[4] = 0; }   /* (no interrupt here: nothing read ahead) */
 #endif
 int plat_sd_read_open(uint32_t sector, uint32_t n)
 {
+#if FM1B_USB_DRIVE
+    host_usb_drain();                           /* (the stream before it ended first) */
+#endif
     host_sda = 0;
     if (host_sd_state != 1)
         return SD_E_STATE;
@@ -1925,16 +2211,55 @@ int plat_sd_read_open(uint32_t sector, uint32_t n)
     host_sda = 1;
     host_sda_next = sector;
     host_sda_end = n ? sector + n : host_sd_n;
+    host_sda_t0 = (uint64_t)now_ms * 1000u;
+    host_sda_k = 0;
     return 0;
 }
+/* FM1B_HOST_SD_OPEN_US / FM1B_HOST_SD_BLOCK_US: a read's first block that long after its open, each block after it
+ * that long after the one before, as the FM-1's card (~2-5 ms, ~0.5 ms at 10 MHz); 0: at once (the default) */
 int plat_sd_read_next(void *buf, uint32_t wait_us)
 {
     int rc;
+    static int open_us = -1, block_us = -1;
     (void)wait_us;
     if (host_sda != 1)
         return SD_E_STATE;
     if (host_sda_next >= host_sda_end)
         return SD_E_RANGE;
+#if FM1B_USB_DRIVE
+    if (host_usb_on()) {                        /* (each block's packets read whole: the loop held; a command each 16) */
+        if (host_sda_k % USB_CHUNK == 0u) {     /* (a command's first block: FM1B_HOST_USB_FIRST_US after its CBW, the
+                                                 * drive fetching; SD_E_BUSY until then unless wait_us covers it, as
+                                                 * usbdisk.c ud_read_next) */
+            static int first_us = -1;
+            const uint64_t t = (uint64_t)now_ms * 1000u + host_stall_us;
+            if (!host_usb_due)
+                host_usb_due = t + (uint64_t)(host_env_n("FM1B_HOST_USB_FIRST_US", &first_us) > 0 ? first_us : 1500);
+            if (t + wait_us < host_usb_due) {
+                host_stall_us += wait_us;       /* (the wait spent) */
+                host_stall_total_us += wait_us;
+                return SD_E_BUSY;
+            }
+            if (host_usb_due > t) {
+                host_stall_us += host_usb_due - t;
+                host_stall_total_us += host_usb_due - t;
+            }
+            host_usb_due = 0;
+        }
+        host_usb_cost(host_sda_k % USB_CHUNK == 0u, 1);
+        host_sda_k++;
+        rc = host_sd_io(host_sda_next, buf, 1, 0);
+        if (rc)
+            host_sda = 0;
+        else
+            host_sda_next++;
+        return rc;
+    }
+#endif
+    if ((uint64_t)now_ms * 1000u < host_sda_t0 + (uint64_t)host_env_n("FM1B_HOST_SD_OPEN_US", &open_us) +
+                                       (uint64_t)host_sda_k * (uint64_t)host_env_n("FM1B_HOST_SD_BLOCK_US", &block_us))
+        return SD_E_BUSY;
+    host_sda_k++;
     rc = host_sd_io(host_sda_next, buf, 1, 0);
     if (rc)
         host_sda = 0;
@@ -1944,6 +2269,9 @@ int plat_sd_read_next(void *buf, uint32_t wait_us)
 }
 int plat_sd_write_open(uint32_t sector)
 {
+#if FM1B_USB_DRIVE
+    host_usb_drain();
+#endif
     host_sda = 0;
     if (host_sd_state != 1)
         return SD_E_STATE;
@@ -1960,6 +2288,10 @@ int plat_sd_write_next(const void *buf)
         return SD_E_STATE;
     if (!buf)
         return 0;
+#if FM1B_USB_DRIVE
+    if (host_usb_on())
+        host_usb_cost(1, 1);                    /* (a WRITE(10) a block: usbdisk.c ud_write_next) */
+#endif
     rc = host_sd_io(host_sda_next, (void *)buf, 1, 1);
     if (rc)
         host_sda = 0;
@@ -1969,6 +2301,135 @@ int plat_sd_write_next(const void *buf)
 }
 #define SD_NO_STREAMS                                  /* (disk mode's streams as plain sector calls: lib/sd_fs.c) */
 #include "sd_fs.c"                              /* the files: FatFs on these sectors, plat_sd_start */
+#if FM1B_CARD_FILES
+#include "files.c"                              /* the card's files over USB: the requests as the computer sends them */
+/* a streamed read's frames (files.c cf_sread): printed as the other answers are, "sx F0..F7" a line */
+static int cf_stream_pkt(uint32_t pkt)
+{
+    const uint32_t cin = pkt & 0xFu, k = cin == 4u || cin == 7u ? 3u : cin - 4u;
+    for (uint32_t i = 0; i < k; i++) {
+        const uint32_t b = pkt >> (8u + 8u * i) & 0xFFu;
+        if (b == 0xF0u)
+            fputs("sx ", stdout);
+        printf("%02X", b);
+        if (b == 0xF7u)
+            putchar('\n');
+    }
+    return 0;
+}
+static void cf_stream_hold(int on) { (void)on; }
+static void cf_stream_idle(void) {}
+static void cf_stream_on(int on) { (void)on; }
+/* a request as tools/fm1_files.py makes it: its answer's length in cf_out */
+static uint32_t sim_cf(uint32_t cmd, const uint8_t *b, uint32_t n) { return cf_cmd(cmd, b, n); }
+static uint32_t sim_cf_crc(FILE *f)               /* a local file's zlib CRC-32 */
+{
+    uint8_t buf[256];
+    uint32_t c = 0xFFFFFFFFu;
+    size_t got;
+    rewind(f);
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0)
+        c = cf_crc_add(c, buf, (uint32_t)got);
+    return ~c;
+}
+static int sim_cf_stat(const char *path, uint32_t *size, uint32_t *crc)   /* CF_STAT: 0, or its status */
+{
+    uint8_t b[256];
+    const uint32_t n = (uint32_t)strlen(path) + 1u;
+    memcpy(b, path, n);
+    if (sim_cf(CF_STAT, b, n) < 14u || cf_out[0])
+        return cf_out[0] ? cf_out[0] : -1;
+    *size = cf_get32(cf_out + 2);
+    *crc = cf_get32(cf_out + 10);
+    return 0;
+}
+/* fput: the local file to the card as path.part in 500-byte writes, checked, renamed (fm1_files.py put) */
+static int sim_fput(const char *local, const char *path)
+{
+    uint8_t b[600], data[500];
+    char part[256];
+    FILE *f = fopen(local, "rb");
+    uint32_t off = 0, size, crc;
+    size_t got;
+    if (!f)
+        return -1;
+    snprintf(part, sizeof part, "%s.part", path);
+    const uint32_t pl = (uint32_t)strlen(part);
+    /* (a request's body 540 bytes at most, as fm1_files.py's BODY_MAX: a long path, shorter pieces; a 255-byte path
+     * and 500 bytes ran past b, 2026-12-10) */
+    const size_t piece = 540u - 5u - pl < sizeof data ? 540u - 5u - pl : sizeof data;
+    do {
+        got = fread(data, 1, piece, f);
+        cf_put32(b, off);
+        b[4] = (uint8_t)pl;
+        memcpy(b + 5, part, pl);
+        memcpy(b + 5 + pl, data, got);
+        if (sim_cf(CF_WRITE, b, 5u + pl + (uint32_t)got) < 5u || cf_out[0] || cf_get32(cf_out + 1) != off + got) {
+            fclose(f);
+            return cf_out[0] ? cf_out[0] : -2;
+        }
+        off += (uint32_t)got;
+    } while (got == piece);
+    const uint32_t want = sim_cf_crc(f);
+    fclose(f);
+    if (sim_cf_stat(part, &size, &crc) || size != off || crc != want)
+        return -3;
+    const uint32_t n1 = pl + 1u, n2 = (uint32_t)strlen(path) + 1u;
+    memcpy(b, part, n1);
+    memcpy(b + n1, path, n2);
+    sim_cf(CF_RENAME, b, n1 + n2);
+    return cf_out[0];
+}
+/* fget: the card's file into a local one in 120-byte reads, checked against its stat */
+static int sim_fget(const char *path, const char *local)
+{
+    uint8_t b[300];
+    uint32_t off = 0, size, crc, m;
+    FILE *f;
+    if (sim_cf_stat(path, &size, &crc))
+        return -1;
+    if (!(f = fopen(local, "w+b")))
+        return -2;
+    const uint32_t pl = (uint32_t)strlen(path) + 1u;
+    do {
+        cf_put32(b, off);
+        memcpy(b + 4, path, pl);
+        m = sim_cf(CF_READ, b, 4u + pl);
+        if (m < 5u || cf_out[0] || cf_get32(cf_out + 1) != off) {
+            fclose(f);
+            return -3;
+        }
+        fwrite(cf_out + 5, 1, m - 5u, f);
+        off += m - 5u;
+    } while (m - 5u == CF_READ_MAX);
+    const int ok = off == size && sim_cf_crc(f) == crc;
+    fclose(f);
+    return ok ? 0 : -4;
+}
+/* fls: a folder's entries through the list's pages, printed; their count, or -1 */
+static int sim_fls(const char *path)
+{
+    uint8_t b[300];
+    uint32_t skip = 0, m, k, cnt = 0;
+    const uint32_t pl = (uint32_t)strlen(path) + 1u;
+    for (;;) {
+        b[0] = (uint8_t)skip, b[1] = (uint8_t)(skip >> 8);
+        memcpy(b + 2, path, pl);
+        m = sim_cf(CF_LIST, b, 2u + pl);
+        if (m < 3u || cf_out[0])
+            return -1;
+        for (k = 3; k + 9u < m; cnt++) {
+            printf("  %s%s %u\n", (const char *)cf_out + k + 9, cf_out[k] & 1u ? "/" : "", (unsigned)cf_get32(cf_out + k + 1));
+            k += 9u + (uint32_t)strlen((const char *)cf_out + k + 9) + 1u;
+        }
+        skip = (uint32_t)(cf_out[1] | cf_out[2] << 8);
+        if (skip == 0xFFFFu)
+            return (int)cnt;
+    }
+}
+#endif
+#else
+static void host_sd_lend(void) {}
 #endif
 uint32_t plat_ticks24(void)                     /* the host's monotonic clock, at the device's rate */
 {
@@ -2075,6 +2536,12 @@ static int ann_wire_send(const uint8_t *p, uint32_t n)
 #endif
 #ifdef APP_BTDEV
 #include "btdev.c"
+#endif
+#if FM1B_MAPPS
+#include "mapp.c"                 /* an m-app opened, and its answer (lib/mapp.h, fm1.toml mapps) */
+#endif
+#if FM1B_CARDS
+#include "cards/cards.c"           /* card samples (lib/cards, fm1.toml card_samples) */
 #endif
 #include "app.c"
 
@@ -2185,7 +2652,7 @@ static uint32_t sim_crc32(uint32_t c, const uint8_t *p, size_t n)
 static void sim_wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 static uint32_t sim_rd32(const uint8_t *p) { return p[0] | p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint8_t sim_img[16 + SIM_NOBJ * (8 + PLAT_STORE_MAX) + 4];
-static size_t sim_backup_image(void)              /* the image into sim_img: its length */
+static size_t sim_backup_image(void)              /* the image into sim_img: its length (0: failed) */
 {
     size_t n = 16;
     int playing = app_backup_playing() != 0;
@@ -2199,8 +2666,25 @@ static size_t sim_backup_image(void)              /* the image into sim_img: its
     for (int i = 0; i < SIM_NOBJ; i++) {
         uint32_t o = sim_objs[i], len = store_len[o] > 0 ? (uint32_t)store_len[o] : 0;
         uint8_t *r = sim_img + n;
-        r[0] = (uint8_t)o, r[1] = (uint8_t)(o >> 8), r[2] = (uint8_t)len, r[3] = (uint8_t)(len >> 8);
+#ifdef APP_BACKUP_ELSEWHERE
+        uint32_t ac;
+        const int w = app_backup_get(o, &len, &ac);   /* (the app's: elsewhere, as backup.c asks) */
+        if (w == -1) {                                /* (left out: backup.c BU_LEFT) */
+            r[0] = (uint8_t)o, r[1] = (uint8_t)(o >> 8), r[2] = r[3] = 0xFF;
+            sim_wr32(r + 4, 0);
+            n += 8;
+            continue;
+        }
+        if (w < 0 || (w > 0 && len && app_backup_read(o, 0, r + 8, len)))
+            return 0;
+        if (!w) {
+            len = store_len[o] > 0 ? (uint32_t)store_len[o] : 0;
+            memcpy(r + 8, store[o], len);
+        }
+#else
         memcpy(r + 8, store[o], len);
+#endif
+        r[0] = (uint8_t)o, r[1] = (uint8_t)(o >> 8), r[2] = (uint8_t)len, r[3] = (uint8_t)(len >> 8);
         sim_wr32(r + 4, sim_crc32(0, r + 8, len));
         n += 8 + len;
     }
@@ -2210,7 +2694,10 @@ static size_t sim_backup_image(void)              /* the image into sim_img: its
 static int sim_backup(const char *path)
 {
     size_t n = sim_backup_image();
-    FILE *f = fopen(path, "wb");
+    FILE *f;
+    if (!n)
+        return -1;
+    f = fopen(path, "wb");
     if (!f)
         return -1;
     fwrite(sim_img, 1, n, f);
@@ -2235,6 +2722,8 @@ static int sim_restore_image(size_t n)            /* sim_img's n bytes: 0, or ba
     for (int i = 0; i < nf; i++) {                /* all checked before anything changes */
         const uint8_t *r = sim_img + pos;
         uint32_t len = r[2] | r[3] << 8;
+        if (len == 0xFFFFu && !sim_rd32(r + 4))      /* (left out) */
+            len = 0;
         if (pos + 8 + len + 4 > n || (uint32_t)(r[0] | r[1] << 8) != sim_objs[i] || len > PLAT_STORE_MAX)
             return 4;
         if (sim_rd32(r + 4) != sim_crc32(0, r + 8, len))
@@ -2251,9 +2740,24 @@ static int sim_restore_image(size_t n)            /* sim_img's n bytes: 0, or ba
             store_len[o] = -1;
             continue;
         }
+        if (len == 0xFFFFu) {                        /* (left out: as it is) */
+            pos += 8;
+            continue;
+        }
+        pos += 8 + len;
+#ifdef APP_BACKUP_ELSEWHERE
+        {
+            const int w = app_backup_put(o, r + 8, len);   /* (the app's: staged, the store's copy erased) */
+            if (w < 0)
+                return 7;
+            if (w > 0) {
+                store_len[o] = -1;
+                continue;
+            }
+        }
+#endif
         memcpy(store[o], r + 8, len);
         store_len[o] = len ? (int)len : -1;       /* (an empty object: none, as storage.c's st_load) */
-        pos += 8 + len;
     }
     app_panic();
     app_backup_restored();
@@ -2581,10 +3085,74 @@ static void boot(void)
 static uint8_t restart_req;                         /* plat_restart: at the end of this millisecond */
 static uint32_t restarts;
 void plat_restart(void) { restart_req = 1; }
+#if FM1B_MAPPS
+/* an m-app in the simulator: FM1B_HOST_MAPP="RESULT FILE" answers in its place ("saved /samples/a.wav", "nothing");
+ * unset, none starts (mapp_reply: silent) */
+void plat_mapp_start(const char *app)
+{
+    const char *a = getenv("FM1B_HOST_MAPP");
+    char note[MAPP_NOTE], back[MAPP_BACK], out[MAPP_NOTE], res[12] = "", file[MAPP_FILE] = "", path[MAPP_PATH];
+    uint32_t len = 0;
+    UINT n;
+    FIL f;
+    printf("  m-app %s\n", app);
+    if (a && sscanf(a, "%11s %127[^\n]", res, file) >= 1 && !mapp_path(app, MAPP_CALL_FILE, path) &&
+        !mapp_read(path, note, &len)) {
+        printf("%.*s", (int)len, note);
+        mapp_get(note, len, "back", back, sizeof back);
+        snprintf(out, sizeof out, "back=%s\nresult=%s\nfile=%s\n", back, res, file);
+        f_unlink(path);
+        mapp_path(app, MAPP_REPLY_FILE, path);
+        if (f_open(&f, path, FA_CREATE_ALWAYS | FA_WRITE) == FR_OK) {
+            f_write(&f, out, (UINT)strlen(out), &n);
+            f_close(&f);
+        }
+    }
+    plat_restart();
+}
+#endif
 #if FM1B_EMU_REBOOT
 static uint8_t web_down;                            /* the browser emulator's restart or update mode: the app is not run,
                                                      * the sound is silence (the page's part "reboot", web/emu/parts) */
 #endif
+
+/* the main loop's modelled stalls (host_stall): its passes and frames wait until sim_stall_end; the longest gap between
+ * two of its passes (expect loop_gap, ms; loop_gap_reset) */
+static uint32_t sim_stall_end, sim_loop_last, sim_loop_gap;
+static uint8_t sim_frame_pend;                  /* (a frame fell due during a stall: it runs first when the stall ends, as the
+                                                 * device's main loop takes the screen and its loop in turn) */
+static void sim_stall(void)
+{
+    static int log_ms = -1;
+    if (host_stall_us >= 1000u) {
+        sim_stall_end = now_ms + (uint32_t)(host_stall_us / 1000u);
+        if (host_env_n("FM1B_HOST_STALL_LOG", &log_ms) > 0 && host_stall_us >= (uint64_t)log_ms * 1000u)
+        {
+#if defined(__APPLE__)
+            if (host_tr_k) {
+                extern intptr_t _dyld_get_image_vmaddr_slide(uint32_t);
+                printf("load 0x%lx\n", (unsigned long)(0x100000000ul + (unsigned long)_dyld_get_image_vmaddr_slide(0)));
+            }
+#endif
+            printf("stall %u ms at %u: %u card calls, %u sectors, %u erases\n", (unsigned)(host_stall_us / 1000u),
+                   (unsigned)now_ms, (unsigned)host_stall_cmds, (unsigned)host_stall_secs, (unsigned)host_stall_erases);
+#if defined(__APPLE__) || defined(__linux__)
+            for (int i = 0; i < host_tr_k; i++) {
+                printf("  %d x", host_tr_n[i]);
+                for (int f = 2; f < 10; f++)
+                    printf(" %p", host_tr[i][f]);
+                printf("\n");
+            }
+#endif
+        }
+    }
+#if defined(__APPLE__) || defined(__linux__)
+    host_tr_k = 0;
+    memset(host_tr_n, 0, sizeof host_tr_n);
+#endif
+    host_stall_us %= 1000u;
+    host_stall_cmds = host_stall_secs = host_stall_erases = 0;
+}
 
 /* one millisecond of the device, in three steps (run_ms; host/rfm1.c calls them on its host's clock): the clock and
  * what runs before the render (sim_ms_begin), the APP_BLOCK-frame renders that have fallen due (sim_render, each),
@@ -2611,7 +3179,26 @@ static void sim_ms_begin(uint32_t ms)
     app_tick();                                 /* 1 kHz, as the device's timer runs it */
 #endif
 #ifdef APP_LOOP
-    app_loop();
+    {                                           /* FM1B_HOST_LOOP_MS=N: the main loop's pass every N ms, as the
+                                                 * device's under a heavy render and screen (25-35 ms), not each ms */
+        static uint32_t every, next;
+        if (!every) {
+            int v = -1;
+            every = host_env_n("FM1B_HOST_LOOP_MS", &v) > 0 ? (uint32_t)v : 1u;
+        }
+        if (now_ms >= next && now_ms >= sim_stall_end && !sim_frame_pend) {
+            if (sim_loop_last && now_ms - sim_loop_last > sim_loop_gap) {
+                static int log_ms = -1;
+                sim_loop_gap = now_ms - sim_loop_last;
+                if (host_env_n("FM1B_HOST_STALL_LOG", &log_ms) > 0 && sim_loop_gap >= (uint32_t)log_ms)
+                    printf("loop gap %u ms, %u to %u\n", (unsigned)sim_loop_gap, (unsigned)sim_loop_last, (unsigned)now_ms);
+            }
+            sim_loop_last = now_ms;
+            next = now_ms + every;
+            app_loop();
+            sim_stall();
+        }
+    }
 #endif
 }
 
@@ -2695,10 +3282,16 @@ static void sim_ms_end(int frame)
         static const uint8_t HELLO[] = {ANN_H0, ANN_H1, ANN_H2, ANN_HELLO, ANN_VER};
         ann_frame(HELLO, sizeof HELLO, now_ms);
     }
-    if (frame)
+    if (now_ms < sim_stall_end)                 /* (the main loop still in a card's read or a flash erase) */
+        sim_frame_pend |= (uint8_t)frame;
+    else if (frame || sim_frame_pend) {
+        sim_frame_pend = 0;
         app_frame();
-    else
+        sim_stall();
+    } else {
         app_input_only();
+        sim_stall();
+    }
 #if FM1B_MIRROR
     mirror_step();
     host_mirror_ms();
@@ -2851,7 +3444,10 @@ static int expect(const char *what, const char *val)
     if (usbh_expect(what, &got))                /* the USB host's device (usbh, usbh_in, usbh_out, usbh_clocks) */
         ;
     else
-    if (!strcmp(what, "store_writes"))
+    if (!strcmp(what, "loop_gap"))                 /* the main loop's longest gap between passes, ms (FM1B_HOST_LOOP_MS,
+                                                    * the stalls FM1B_HOST_SD_* / FM1B_HOST_ERASE_US model) */
+        got = (int)sim_loop_gap;
+    else if (!strcmp(what, "store_writes"))
         got = (int)store_writes;
     else if (!strcmp(what, "restarts"))            /* plat_restart's since the start */
         got = (int)restarts;
@@ -2904,7 +3500,13 @@ static int expect(const char *what, const char *val)
 #ifdef APP_BATTERY_RAW
     else if (!strcmp(what, "battery_raw"))          /* plat_battery_raw: the battery's reading (the host's: full) */
         got = (int)plat_battery_raw();
+    else if (!strcmp(what, "battery_charging"))     /* plat_battery_charging: -1, the chip cannot tell (as on the device) */
+        got = plat_battery_charging();
+    else if (!strcmp(what, "battery_mv"))           /* plat_battery_mv (the host's full cell: 620 counts) */
+        got = (int)plat_battery_mv();
 #endif
+    else if (!strcmp(what, "backlight"))            /* plat_backlight's level, 0 .. 16 */
+        got = (int)host_bl;
 #ifdef APP_DIM_LEVELS
     else if (!strcmp(what, "dim_ns"))               /* the dim pulse (plat_dim_ns, else the glow's), ns */
         got = (int)dim_pulse();
@@ -2925,6 +3527,8 @@ static int expect(const char *what, const char *val)
         got = (int)usb_play_q12;
     else if (!strcmp(what, "usb_audio_full"))       /* plat_usb_audio_full: 1 full, 0 at MASTER */
         got = uac_full;
+    else if (!strcmp(what, "usb_audio_stereo"))     /* plat_usb_audio_stereo: 1 a plain stereo input */
+        got = uac_two;
     else if (!strcmp(what, "midi_out"))
         got = (int)midi_out_count;
     else if (!strcmp(what, "midi_in_from"))         /* plat_midi_in_from: 1 USB, 2 BLE, 8 BLE-DEV, 0 TRS */
@@ -2935,6 +3539,12 @@ static int expect(const char *what, const char *val)
         got = ble_state;
     else if (!strcmp(what, "ble_dev"))              /* the Bluetooth MIDI device: BLE_DEV_* (4 connected) */
         got = bdev_state;
+#ifdef APP_BLE_AUX
+    else if (!strcmp(what, "aux_writes"))           /* plat_ble_aux_write calls taken */
+        got = (int)baux_writes;
+    else if (!strncmp(what, "aux_byte", 8))         /* aux_byteN: byte N of the last write */
+        got = (uint32_t)atoi(what + 8) < baux_last_n ? baux_last[atoi(what + 8)] : -1;
+#endif
 #ifdef APP_CPU_KHZ
     else if (!strcmp(what, "cpu_khz"))              /* plat_cpu_khz: the CPU's clock (the host's: 0, none) */
         got = (int)plat_cpu_khz();
@@ -3002,7 +3612,7 @@ static void out_path(char *out, size_t n, const char *dir, const char *a)
     else
         snprintf(out, n, "%s", a);
 }
-#if FM1B_MIRROR || FM1B_COMPANION
+#if FM1B_MIRROR || FM1B_COMPANION || FM1B_CARD_FILES
 /* --serve: the simulator driven over stdin (see the top) */
 static uint32_t sv_unpack7(const uint8_t *in, uint32_t n, uint8_t *out)
 {
@@ -3066,6 +3676,32 @@ static int serve(const char *dir)
                     sum += dec[i];
                 if ((uint8_t)~sum != dec[d - 1])
                     continue;
+#if FM1B_CARD_FILES
+                const uint32_t m = cf_cmd(dec[2], dec + 6, d - 7u);   /* the card's files: the answer at once */
+                if (m) {
+                    uint32_t sum = 0, k, acc = 0, nb = 0;
+                    uint8_t msg[6 + CF_OUT_MAX + 1];
+                    msg[0] = 0, msg[1] = 0x59, msg[2] = dec[2], msg[3] = (uint8_t)m, msg[4] = (uint8_t)(m >> 8), msg[5] = 0;
+                    for (k = 0; k < m; k++)
+                        msg[6 + k] = cf_out[k], sum += cf_out[k];
+                    msg[6 + m] = (uint8_t)~sum;
+                    fputs("sx F0", stdout);
+                    for (k = 0; k < 7u + m; k++) {        /* (ota.c's pack7: 7 bits a byte, the low ones first) */
+                        acc |= (uint32_t)msg[k] << nb;
+                        nb += 8u;
+                        while (nb >= 7u) {
+                            printf("%02X", acc & 0x7Fu);
+                            acc >>= 7;
+                            nb -= 7u;
+                        }
+                    }
+                    if (nb)
+                        printf("%02X", acc & 0x7Fu);
+                    puts("F7");
+                    fflush(stdout);
+                    continue;
+                }
+#endif
 #if FM1B_MIRROR
                 if (d == 8 && dec[2] == MR_REQ)
                     mirror_cmd(dec[6]);
@@ -3189,8 +3825,11 @@ static int hsx_in(const char *hex)
     if (!hsx_session)
         return 0;                                 /* (no computer: nothing comes in) */
 #ifdef APP_SYSEX_BYTE
+    hsx_taken = 0;
     for (i = 0; i < n && (i == 0 || i + 1u == n || raw[i] < 0x80u); i++)
         app_sysex_byte(raw[i]);                   /* (as the USB interrupt hands them over: to a status inside) */
+    if (hsx_taken)
+        return 0;                                 /* (plat_sysex_take: the app's, not queued) */
 #endif
     if (!ok || n - 2u > HOST_SX_MAX)
         return 0;                                 /* (a status byte inside, or too long: the device drops it) */
@@ -3251,7 +3890,7 @@ int main(int argc, char **argv)
     int lineno = 0, fails = 0;
     plat_host_dir = dir;
     if (argc < 2) {
-        fprintf(stderr, "usage: %s SCRIPT [OUTDIR]%s\n", argv[0], FM1B_MIRROR || FM1B_COMPANION ? " | --serve [OUTDIR]" : "");
+        fprintf(stderr, "usage: %s SCRIPT [OUTDIR]%s\n", argv[0], FM1B_MIRROR || FM1B_COMPANION || FM1B_CARD_FILES ? " | --serve [OUTDIR]" : "");
         return 2;
     }
     if (getenv("FM1B_FLASH") && getenv("FM1B_FLASH")[0]) {   /* a power-on with that flash (a 1 MiB image) */
@@ -3263,7 +3902,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[1], "--serve"))            /* (--serve: stdout is the tool's) */
             printf("  ok   power-on with the flash of %s (%u store objects)\n", getenv("FM1B_FLASH"), (unsigned)k);
     }
-#if FM1B_MIRROR || FM1B_COMPANION
+#if FM1B_MIRROR || FM1B_COMPANION || FM1B_CARD_FILES
     if (!strcmp(argv[1], "--serve")) {
         snprintf(out, sizeof out, "%s/midi_out.txt", dir);
         midi_log = fopen(out, "w");
@@ -3289,11 +3928,13 @@ int main(int argc, char **argv)
         ann_frame(HELLO, sizeof HELLO, now_ms);
     }
     while (fgets(line, sizeof line, sc)) {
-        char cmd[32] = {0}, a[256] = {0}, b[64] = {0}, c[64] = {0}, d[64] = {0};
+        char cmd[32] = {0}, a[256] = {0}, b[256] = {0}, c[64] = {0}, d[64] = {0};   /* (b: a card path, fput's) */
         lineno++;
-        if (line[0] == '#' || sscanf(line, "%31s %255s %63s %63s %63s", cmd, a, b, c, d) < 1)
+        if (line[0] == '#' || sscanf(line, "%31s %255s %255s %63s %63s", cmd, a, b, c, d) < 1)
             continue;
         plat_host_line = line;
+        host_stall_us = 0;                          /* (the script's own calls, as cardload's, cost the main loop nothing) */
+        host_stall_cmds = host_stall_secs = host_stall_erases = 0;
 #ifdef APP_HOST_CMD
         if (app_host_cmd(cmd, a, b, c, d))          /* the app's own commands (app.h; more words: plat_host_line) */
             continue;
@@ -3453,6 +4094,11 @@ int main(int argc, char **argv)
             } else
                 snprintf(host_sd_path, sizeof host_sd_path, "%s", a);
 #endif
+#if FM1B_USB_DRIVE
+        } else if (!strcmp(cmd, "usbdrive")) {      /* usbdrive FILE | out: a USB drive's image on the port, or out */
+            snprintf(host_usb_path, sizeof host_usb_path, "%s", strcmp(a, "out") ? a : "-");
+            run_ms(1);
+#endif
         } else if (!strcmp(cmd, "jack")) {          /* jack in | jack out: the headphone jack (plat_headphones) */
             host_hp = !strcmp(a, "in");
             run_ms(2);
@@ -3577,6 +4223,8 @@ int main(int argc, char **argv)
         else if (!strcmp(cmd, "res"))             /* res 0|1: the resource region there or not */
             res_there = atoi(a) != 0;
 #endif
+        else if (!strcmp(cmd, "loop_gap_reset"))  /* loop_gap_reset: expect loop_gap counts from here */
+            sim_loop_gap = 0;
         else if (!strcmp(cmd, "data_erase"))      /* data_erase OFFSET: plat_data_erase, as an app calls it */
             data_cmd_rc = plat_data_erase((uint32_t)strtoul(a, 0, 0));
         else if (!strcmp(cmd, "data_write")) {    /* data_write OFFSET HEX: plat_data_write of those bytes */
@@ -3617,6 +4265,9 @@ int main(int argc, char **argv)
             app_host_reboot();                  /* the app forgets what RAM would (app.h) */
 #endif
             usbh_reboot();                      /* (every boot is a device: plat_usb_host) */
+#if FM1B_SD && FM1B_USB_DRIVE
+            host_drive = PLAT_DRIVE_MCARD;      /* (the drive's choice is the app's to make again) */
+#endif
             boot();
         } else if (!strcmp(cmd, "crash") || !strcmp(cmd, "crash_in_save") || !strcmp(cmd, "power")) {
             if (!strcmp(cmd, "power")) {
@@ -3758,6 +4409,28 @@ int main(int argc, char **argv)
         } else if (!strcmp(cmd, "mirror_rate")) {     /* mirror_rate N: USB's pace for the mirror, bytes a millisecond */
             mr_rate = (uint32_t)atoi(a);
 #endif
+#if FM1B_CARD_FILES
+        } else if (!strcmp(cmd, "fput")) {
+            const int rc = sim_fput(a, b);
+            printf("%s fput %s %s: %d\n", rc ? "FAIL" : "  ok", a, b, rc);
+            fails += rc != 0;
+        } else if (!strcmp(cmd, "fget")) {
+            out_path(out, sizeof out, dir, b);
+            const int rc = sim_fget(a, out);
+            printf("%s fget %s: %d\n", rc ? "FAIL" : "  ok", a, rc);
+            fails += rc != 0;
+        } else if (!strcmp(cmd, "fls")) {
+            const int n = sim_fls(a);
+            printf("%s fls %s: %d entries\n", n == atoi(b) ? "  ok" : "FAIL", a, n);
+            fails += n != atoi(b);
+        } else if (!strcmp(cmd, "frm") || !strcmp(cmd, "fmkdir")) {
+            uint8_t rb[256];
+            const uint32_t n = (uint32_t)strlen(a) + 1u;
+            memcpy(rb, a, n);
+            sim_cf(cmd[1] == 'r' ? CF_DELETE : CF_MKDIR, rb, n);
+            printf("%s %s %s: %d\n", cf_out[0] ? "FAIL" : "  ok", cmd, a, cf_out[0]);
+            fails += cf_out[0] != 0;
+#endif
 #if FM1B_BACKUP
         } else if (!strcmp(cmd, "backup") || !strcmp(cmd, "restore")) {
             out_path(out, sizeof out, dir, a);
@@ -3771,6 +4444,13 @@ int main(int argc, char **argv)
                 app_say(restore_rc == 10 ? "STOP FIRST" : "RESTORE FROM USB",
                         !restore_rc ? "RESTORED" : restore_rc == 10 ? "then restore" : "NOT RESTORED");
             }
+            run_ms(1);
+        } else if (!strcmp(cmd, "backupfails")) {     /* backupfails FILE: a backup that must fail (an app's object out of
+                                                       * reach: APP_BACKUP_ELSEWHERE), nothing written */
+            out_path(out, sizeof out, dir, a);
+            const int ok = sim_backup(out) != 0;
+            printf("%s backupfails\n", ok ? "  ok" : "FAIL");
+            fails += !ok;
             run_ms(1);
         } else if (!strcmp(cmd, "backup_damage")) {   /* a byte of a backup file changed (at its middle) */
             FILE *bf;

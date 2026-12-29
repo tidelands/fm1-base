@@ -25,7 +25,8 @@ static void lcd_sync(void)                 /* as device/lcd.c's: a card stream e
 }
 #define LCD_BAUD 0u
 static uint32_t lcd_baud_run = LCD_BAUD;    /* (lcd.c's: the panel's clock after lcd_init) */
-uint32_t plat_ms(void) { return sdm_ms; }
+static int ms_still;                        /* as before TIMER5 starts: plat_ms stands still */
+uint32_t plat_ms(void) { return ms_still ? 0u : sdm_ms; }
 
 #define FM1B_MSC 1                      /* plat_sd_disk, on a disk mode always mounted */
 int plat_disk_poll(void) { return PLAT_DISK_MOUNTED; }
@@ -139,6 +140,42 @@ static void fs_test(int fmt, const char *img_out)
     }
 }
 
+/* sd_wake (lcd.c lcd_init, before the panel's first command): the card left ready, never idle after CMD0 alone; plat_ms
+ * stands still there, so no card and a stuck one must end by the counts */
+static void wake_test(const char *what, int hc, int v2)
+{
+    printf("sd: the start before the panel: %s\n", what);
+    card(65536, hc, v2);
+    ms_still = 1;
+    sd_wake(4u);
+    ms_still = 0;
+    CHECK(sdm.idle == 0);
+    CHECK(sdm.sel == 0 || sdm.open == 0);          /* (the bus the panel's again) */
+    CHECK(plat_sd_start() == SD_E_NOFS);           /* the start proper, on a card already ready */
+}
+static void wake_none_test(void)
+{
+    uint32_t t0;
+    printf("sd: the start before the panel: no card, a stuck card, one never ready\n");
+    card(65536, 1, 1);
+    ms_still = 1;
+    sdm.absent = 1;
+    t0 = sdm_ms;
+    sd_wake(4u);
+    CHECK(sdm_ms - t0 < 20u);
+    sdm.absent = 0;
+    sdm.stuck = 1;
+    t0 = sdm_ms;
+    sd_wake(4u);
+    CHECK(sdm_ms - t0 < 20u);
+    sdm.stuck = 0;
+    sdm.init_left = 1000000;                       /* never ready */
+    t0 = sdm_ms;
+    sd_wake(4u);
+    CHECK(sdm_ms - t0 < 2000u);
+    ms_still = 0;
+}
+
 int main(int argc, char **argv)
 {
     plat_sd_info_t in;
@@ -153,14 +190,37 @@ int main(int argc, char **argv)
     CHECK(plat_sd_state() == 1 && plat_sd_sectors() == 131072);
     plat_sd_info(&in);
     CHECK(in.khz == 20000 && in.dma == 1 && in.hc == 1 && in.ver == 2);
+    CHECK(in.hs == 1 && sdm.hs == 1);                      /* High Speed (CMD6) taken */
     raw_test("SDHC");
     fs_test(FM_FAT32, argc > 1 ? argv[1] : 0);
+    {   /* the same with FatFs's sector cache lent (plat_sd_cache): the same files, its reads answered from it */
+        static uint32_t cache[8 * 128];
+        uint32_t hits, reads, h0, r0;
+        printf("sd: SDHC, the sector cache lent\n");
+        card(131072, 1, 1);
+        plat_sd_cache_stats(&h0, &r0);
+        plat_sd_cache(cache, sizeof cache);
+        fs_test(FM_FAT32, 0);
+        plat_sd_cache_stats(&hits, &reads);
+        plat_sd_cache(0, 0);
+        printf("  %u of %u single-sector reads from the cache\n", (unsigned)(hits - h0), (unsigned)(reads - r0));
+        CHECK(reads > r0 && hits > h0);
+    }
 
+    wake_test("SDHC", 1, 1);
+    wake_test("SDSC v2", 0, 1);
+    wake_test("SDSC v1", 0, 0);
+    wake_none_test();
     printf("sd: SDSC v2 32 MiB\n");
     card(65536, 0, 1);
     CHECK(plat_sd_start() == SD_E_NOFS);
     plat_sd_info(&in);
     CHECK(in.hc == 0 && in.ver == 2 && in.sectors == 65536);
+    card(65536, 0, 1);                                     /* (one that doesn't offer High Speed: started as before) */
+    sdm.no_hs = 1;
+    CHECK(plat_sd_start() == SD_E_NOFS);
+    plat_sd_info(&in);
+    CHECK(in.hs == 0 && sdm.hs == 0 && in.sectors == 65536 && in.khz == 20000);
     raw_test("SDSC v2");
     fs_test(FM_FAT, 0);
 
@@ -168,7 +228,7 @@ int main(int argc, char **argv)
     card(32768, 0, 0);
     CHECK(plat_sd_start() == SD_E_NOFS);
     plat_sd_info(&in);
-    CHECK(in.ver == 1 && in.sectors == 32768);
+    CHECK(in.ver == 1 && in.sectors == 32768 && in.hs == 0);   /* (a v1 card: no CMD6) */
     raw_test("SDSC v1");
     fs_test(FM_FAT, 0);
 
@@ -204,6 +264,33 @@ int main(int argc, char **argv)
         CHECK(in.khz == 15000);                            /* two failures in a row: a step down */
         sdm.flip_next = 10;
         CHECK(plat_sd_read(7, r, 1) == SD_E_CRC);          /* never right: an error, not wrong data */
+    }
+
+    printf("sd: start tokens garbled now and then: a step down at the 16th in a minute; error tokens: none\n");
+    card(131072, 1, 1);
+    CHECK(plat_sd_start() == SD_E_NOFS);
+    {
+        int k, ok = 1;
+        plat_sd_info(&in);
+        const uint32_t g0 = in.why[SD_WHY_GARBLED], c0 = in.crc_errors;
+        for (k = 0; k < 20; k++) {                         /* (the card's own errors: a slower clock wouldn't help) */
+            sdm.tok_next = 1;
+            ok &= plat_sd_read(8, r, 1) == 0 && !memcmp(r, sdm.img + 8 * 512, 512);
+            ok &= plat_sd_read(9, r, 1) == 0;
+        }
+        plat_sd_info(&in);
+        CHECK(ok && in.khz == 20000 && in.why[SD_WHY_TOKEN] >= 20);
+        for (k = 0; k < 15; k++) {                         /* (garbled, never two in a row) */
+            sdm.garble_next = 1;
+            ok &= plat_sd_read(8, r, 1) == 0 && !memcmp(r, sdm.img + 8 * 512, 512);
+            ok &= plat_sd_read(9, r, 1) == 0;
+        }
+        plat_sd_info(&in);
+        CHECK(ok && in.khz == 20000 && in.why[SD_WHY_GARBLED] == g0 + 15 && in.crc_errors == c0);
+        sdm.garble_next = 1;
+        CHECK(plat_sd_read(8, r, 1) == 0 && !memcmp(r, sdm.img + 8 * 512, 512));
+        plat_sd_info(&in);
+        CHECK(in.khz == 15000);                            /* the 16th: a step down */
     }
 
     printf("sd: the card as a USB drive\n");

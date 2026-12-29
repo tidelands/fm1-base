@@ -99,12 +99,14 @@ int plat_headphones(void);             /* the headphone jack's switch (PB5: 0 wi
                                         * pass and debounced (a state counts once the pin held it 100 ms: the contact
                                         * bounces ~150 ms a plug): 1 headphones in, 0 nothing plugged; -1 not read yet (the
                                         * host: its script's "jack"). The speaker mutes itself in hardware on a plug */
-int plat_battery_charging(void);       /* the supply, read from the chip's own power registers twice a second (P33: P3_LDO5V_CON bit 5
-                                        * LDO5V_DET, P3_CHG_CON0 bit 0 CHARGE_EN, P3_CHG_READ bit 0 the charge-full flag; JieLi AC79
-                                        * SDK p33.h): 0 no 5 V on the supply pin (running on the cell), 1 5 V present and the
-                                        * chip's charger not running (full, off, or an external charger), 2 5 V present, the chip's
-                                        * charger on and not full = charging; -1 not read yet. The registers are the SDK's: not yet
-                                        * measured on an FM-1. Built for an app with APP_BATTERY_RAW (below) */
+int plat_battery_charging(void);       /* whether the battery is charging: -1, the chip cannot tell (an FM-1 has no charger line it can
+                                        * read: the charger is a separate IC; plat_battery's 4, a USB host configured, says data, not
+                                        * charge). 0 on the cell, 1 powered and not charging, 2 charging are for a board whose chip
+                                        * reads its charger. Built for an app with APP_BATTERY_RAW (below) */
+int32_t plat_battery_mv(void);         /* the cell's volts in mV from plat_battery_raw (device/batt_volts.h: 6.61 mV a count, measured on one
+                                        * unit with a meter between 3.65 and 4.14 V; the rest of the units are not), 0 = not read yet. About
+                                        * 45 mV high while a charger is connected, and lower under load (the cell's own sag). Built for an
+                                        * app with APP_BATTERY_RAW (below) */
 
 /* lights: bright buttons and keys, and dim ones (a short pulse each scan frame; a bright bit wins); glow 0 the dim
  * ones off, 1 low, 2 high. Bit NB in buttons / dim_buttons is PLAY's second, green LED */
@@ -123,6 +125,17 @@ void plat_dim_ns(uint32_t ns);
  * while plat_play_red(1) */
 void plat_leds(uint32_t buttons, uint32_t keys);
 void plat_glow(int on);
+/* The screen's backlight: lit on `level` of every 16 ticks of the 10 kHz scan, PLAT_BACKLIGHT_MIN (4, a quarter) ..
+ * PLAT_BACKLIGHT_FULL (16, the default); a level outside is taken as the nearest. No lower level and no off: the FM-1's
+ * backlight driver latches off when it is dark for over ~0.5 ms, until a power-off. It dims without a colour shift and
+ * costs the keys nothing. For a GLOBAL setting such as 25 / 50 / 75 / 100 %, use 4, 8, 12, 16 and save it with the
+ * app's settings: the platform keeps no level, and every start is full until the app sets one. The crash screen is
+ * always full. The host simulator keeps it (expect backlight), the browser emulator dims its screen with it. Only with
+ * fm1.toml backlight = true (FM1B_BACKLIGHT); without it the screen is always full and plat_backlight does nothing */
+#define PLAT_BACKLIGHT_MIN 4u
+#define PLAT_BACKLIGHT_FULL 16u
+void plat_backlight(uint32_t level);
+uint32_t plat_backlight_level(void);
 void plat_play_red(int red);
 
 /* MIDI: 4-byte USB-MIDI event packets (byte 0 = cable / CIN, then status, data 1, data 2). In from USB, the TRS jack
@@ -167,7 +180,8 @@ uint32_t plat_midi_out_link(void);     /* a number that changes at each new USB 
  * USB session ended (a device lost, the mode changed): release what its notes hold. Without FM1B_USB_HOST all stay
  * USBH_OFF / 0. */
 enum { USBH_OFF, USBH_LOOKING, USBH_CONNECTED };
-enum { USBH_MSG_NONE, USBH_MSG_ON, USBH_MSG_OFF, USBH_MSG_MIDI, USBH_MSG_NOMIDI, USBH_MSG_LOW, USBH_MSG_LOST };
+enum { USBH_MSG_NONE, USBH_MSG_ON, USBH_MSG_OFF, USBH_MSG_MIDI, USBH_MSG_NOMIDI, USBH_MSG_LOW, USBH_MSG_LOST,
+       USBH_MSG_DRIVE };                               /* (a USB drive found: fm1.toml usb_drive, plat_drive_*) */
 void plat_usb_host(int on);
 int plat_usb_host_state(void);
 int plat_usb_host_msg(void);
@@ -175,7 +189,9 @@ int plat_usb_host_msg(void);
  * the three bytes, as on the wire: every cable, SysEx too) come to plat_usb_host_rx instead of the MIDI input, for an
  * app that speaks to the device itself (a Launchpad in Programmer mode); 0 gives them back to the MIDI input. Packets
  * waiting are dropped at each change. TO_USB still sends what the app writes, any cable and SysEx, unchanged.
- * plat_usb_host_rx: 1 and the oldest packet, 0 when none. Without FM1B_USB_HOST: nothing comes */
+ * plat_usb_host_rx: 1 and the oldest packet, 0 when none. Without FM1B_USB_HOST, or with app.h APP_USB_HOST_NO_RAW
+ * (256 B of RAM saved): nothing comes. A firmware that wants only a USB drive (usb_drive) can leave out MIDI devices
+ * (app.h APP_USB_HOST_NO_MIDI, ~1.3 KB of flash) and devices behind a hub (APP_USB_HOST_NO_HUB, ~0.7 KB) */
 void plat_usb_host_raw(int on);
 int plat_usb_host_rx(uint32_t *pkt);
 int plat_usb_lost(void);
@@ -282,6 +298,17 @@ int plat_ble_device_fail(uint32_t *code);   /* why the last connection to a devi
                                         * code (the link layer's reason, the ATT error or the SMP reason) */
 uint32_t plat_ble_device_flags(void);  /* PLAT_BLE_DF_* */
 int plat_ble_rpa_resolve(const uint8_t irk[16], const uint8_t addr[6]);   /* 1: addr is a private address made from irk */
+/* A device's own settings service beside its MIDI (app.h APP_BLE_AUX, the own stack's central only; else none of this
+ * does anything): plat_ble_aux_want names its 16-bit service UUID (e.g. M-VAVE's 0xAE40) before connecting; once the
+ * device is READY its services are listed and that one's first writable characteristic is found, and
+ * plat_ble_aux_ready says so; plat_ble_aux_write sends bytes to it (0 sent, -1 not ready or too long, -2/-3 not now:
+ * try again later); its notifications come to app_ble_aux_rx (the radio's interrupt: short). plat_ble_aux_svc lists
+ * the device's services (uuid: 2 or 16 bytes, least significant first) for a tool. */
+void plat_ble_aux_want(uint16_t uuid16);
+int plat_ble_aux_ready(void);
+int plat_ble_aux_write(const uint8_t *d, uint32_t n);
+int plat_ble_aux_svc(int i, uint8_t uuid[16], int *len);
+void app_ble_aux_rx(const uint8_t *d, uint32_t n);
 void app_ble_scan_report(const uint8_t *pdu, uint32_t n, uint32_t rssi);
 void app_ble_device_keys(const struct plat_ble_keys *k);
 /* Bluetooth on or off, as the player asks: off ends every link, stops advertising and scanning (the radio quiet);
@@ -409,6 +436,24 @@ int plat_net_task(void (*fn)(void *), void *arg, const char *name);   /* a task 
 #ifndef FM1B_WIFI_OWN
 #define FM1B_WIFI_OWN 0
 #endif
+/* The Wi-Fi remote's way in (fm1.toml wifi_remote = true, device/wifi_remote.c, docs/wifi/REMOTE.md): a device not
+ * paired yet waits a minute. By default the panel's PLAY held 2 s lets it in; an app whose PLAY held is its own
+ * defines APP_WIFI_ADMIT (app.h) and lets it in from its own UI. Main loop only. (Without the option: none waits.)
+ *   int plat_wifi_remote_waiting(void)  1 while a device waits to be let in
+ *   int plat_wifi_remote_admit(void)    let that device in: 1 done, 0 none waiting
+ *   void plat_wifi_remote_show_join(void)  how to join the FM-1's own network (its name and password) on the screen
+ *                                       for 30 s, as PLAY held 2 s with nobody waiting does: only with wifi_ap, while
+ *                                       the FM-1 is the access point, and never over a paired device's screen.
+ *                                       Nothing is shown unless asked (not at power-on) */
+#if FM1B_WIFI_REMOTE
+int plat_wifi_remote_waiting(void);
+int plat_wifi_remote_admit(void);
+void plat_wifi_remote_show_join(void);
+#else
+static inline int plat_wifi_remote_waiting(void) { return 0; }
+static inline int plat_wifi_remote_admit(void) { return 0; }
+static inline void plat_wifi_remote_show_join(void) {}
+#endif
 #define PLAT_WIFI_STORE_SIZE 336u
 enum { WIFI_MODE_OFF, WIFI_MODE_AUTO, WIFI_MODE_MAN, WIFI_MODE_AP, WIFI_MODE_AP_MAN, WIFI_MODE_JANK, WIFI_MODE_JANK_HOST, WIFI_MODE_JANK_AUTO };   /* JANK_AUTO: MODE JANK (wifi/wifi_jank.h: the FM-1s of a GROUP on one channel, no access point), what is stored; WIFI_MODE_JANK asks for it too, and a
                                          * record's JANK or JANK_HOST (from before 2026-11-04) reads as it */
@@ -526,6 +571,11 @@ int plat_wifi_ap_channel(void);        /* the channel in use (AUTO: the one chos
                                         * plat_wifi_ap_start runs) */
 int plat_wifi_ap_channel_auto(void);   /* 1: CHANNEL is AUTO */
 int plat_wifi_ap_name(char *name);     /* the network's name (33 bytes, may be 0): its length */
+int plat_wifi_set_jank(int on);          /* JANK's switch alone (WI-FI's stays; both may be ON, beside each other on the router's channel): 0, or -1 refused (WI-FI is the own network, or no JANK in this build) */
+int plat_wifi_jank_on(void);            /* JANK's switch */
+int plat_wifi_jank_why(void);           /* JANK's reason: 0 on the air or OFF, 1 waits (WI-FI is ON and not joined), 2 not allowed (WI-FI is the own network) */
+int plat_wifi_jank_ch(void);            /* the channel the group is on (0: not up); beside the router: the router's */
+int plat_wifi_jank_locked(void);        /* 0 alone, 1 beside the router (this unit sends the LOCK frame), 2 and another unit's LOCK of the group was heard on this channel lately */
 int plat_wifi_jank(void);               /* MODE JANK: the FM-1s heard lately (0: none yet), -1 not running (starting, another mode), -2 the radio cannot start */
 int plat_wifi_jank_stat(int i, uint32_t v[4]);   /* MODE JANK running, 1 and v: i 0: the channel, frames sent, failed to send, kept; i 1..: the unit heard (its number, its frames, its signal as -dBm, ms since); 0: no such */
 int plat_wifi_ap_has_key(void);        /* a typed password's key is kept */
@@ -685,7 +735,18 @@ const uint8_t *plat_data(uint32_t off);   /* read in place; 0 = outside the wind
  * that tells the installers which bootloader the FM-1 has. Read only; main loop; 0 = read */
 int plat_boot_read(uint32_t off, void *dst, uint32_t n);
 int plat_data_erase(uint32_t off);        /* the 4 KiB sector at off (aligned); 0 = done */
+/* the same a window at a time, the erase suspended between calls (main loop: a pass is never held up by it): begin, then
+ * more until 0; each 1 still erasing, 0 done, < 0 failed. Any other flash call finishes it first */
+int plat_data_erase_begin(uint32_t off);
+int plat_data_erase_more(void);
 uint32_t plat_flash_held(void);           /* erases since boot that held the sound for the whole erase (above) */
+/* fn called (main loop) in the pauses of an erase in windows (FM1B_ERASE_SLICED), every 4 ms at most: work that must
+ * not wait out the whole erase, such as the card streams' reads (an erase holds the main loop 40 to 90 ms while the
+ * render plays). It must not touch the flash. 0: none */
+void plat_erase_gap(void (*fn)(void));
+/* (card_files) a count of the card's files changed over USB (written, deleted, renamed, a folder made): a change means
+ * the app's view of the card (its lists, which files are there) may be out of date; look again once it rests */
+uint32_t plat_card_files_changed(void);
 int plat_data_write(uint32_t off, const void *src, uint32_t n);   /* src in RAM; 0 = done */
 /* plat_data_write programs, as NOR flash does: each byte becomes what it was AND what is written (bits go from 1 to
  * 0 only, and only an erase sets them again). So it writes into erased flash, and it may also clear bits in place, in
@@ -702,6 +763,11 @@ int plat_sysex_send(const uint8_t *frame, uint32_t n);   /* 0 = queued whole; -1
 uint32_t plat_sysex_room(void);        /* the bytes of SysEx the ring takes now without a wait: 0 with no computer, the
                                         * bus asleep, or a send under way. A send that must never wait checks it */
 uint32_t plat_sysex_queued(void);      /* the bytes still in the ring, not yet read (0: all out) */
+/* from app_sysex_byte (APP_SYSEX_BYTE, below), inside a frame: the rest of it is the app's, read byte by byte there, and
+ * it is not queued for the main loop (no app_sysex for it). The main loop takes one frame a pass, so with a screen
+ * drawn every pass many small frames fill that queue, and the notes behind them wait too. Not for the platform's own
+ * frames (F0 7D 53, F0 7D 4C, the update's): taken, they are lost */
+void plat_sysex_take(void);
 /* a frame streamed as it is made, for one too long to build first (a screen mirrored as it is drawn): begin, its bytes
  * F0 .. F7 in any number of puts, end. The ring is the stream's from begin to end (no other SysEx, no note out in
  * between: keep it short), each packet going in as soon as it is whole. A put waits while the ring is full and the
@@ -715,6 +781,8 @@ uint32_t plat_sysex_queued(void);      /* the bytes still in the ring, not yet r
 int plat_sysex_begin(void);            /* 0 = the stream is open; -1 = no computer, or a send under way */
 int plat_sysex_put(const uint8_t *p, uint32_t n);   /* 0 = in the ring (the last bytes held until more or end) */
 int plat_sysex_end(void);              /* the last packet out, the ring free again: 0 = the frame went whole */
+int plat_usb_alive(void);              /* 1: a computer has set the FM-1 up and the bus is not idle; 0 when the cable is pulled or the computer
+                                        * sleeps (plat_usb_session stays set until the next bus reset, so it cannot tell) */
 uint32_t plat_usb_session(void);       /* 0: no computer has set the FM-1 up; else a number that changes at every new
                                         * one (a bus reset, the cable out and in): what an app keeps for a connection
                                         * (a client's session) it drops when this changes */
@@ -754,11 +822,17 @@ void plat_usb_net_present(int on);        /* the adapter presented or not (the d
                                            * plat_console_present: in app_init before USB starts; later the FM-1 leaves
                                            * the bus and comes back as the other device */
 uint32_t plat_usb_net_addr(void);         /* the FM-1's address on the cable (host order; 0: none) */
+int plat_usb_net_on(void);                /* the usbnet switch as the app's Wi-Fi record keeps it (WN_RSV_USBNET; a record without it: 0). It does NOT present the
+                                           * adapter by itself: an app that has the switch applies it (plat_usb_net_set, or plat_usb_net_present at boot) */
+void plat_usb_net_set(int on);            /* the switch kept with the Wi-Fi settings (saved with them) and the adapter presented or not now: the computer sees an
+                                           * adapter or none (MIDI and the rest unchanged; the FM-1 drops off the bus for about a second) */
 #else
 static inline int plat_usb_net(void) { return USB_NET_NONE; }
 static inline int plat_usb_net_shared(void) { return 0; }
 static inline void plat_usb_net_present(int on) { (void)on; }
 static inline uint32_t plat_usb_net_addr(void) { return 0; }
+static inline int plat_usb_net_on(void) { return 0; }
+static inline void plat_usb_net_set(int on) { (void)on; }
 #endif
 
 /* the app's own commands in the update's SysEx framing (F0 pack7(00 59 cmd len24 body ~sum) F7: felucca-bsp ota.c),
@@ -775,6 +849,12 @@ void plat_host_patience(uint32_t try_ms, uint32_t total_ms);   /* each try's wai
 /* USB audio full (FM1B_UAC): 1, the USB audio input at full level (the app's render at gain 4096), MASTER for the
  * speaker and headphones only; 0, both at MASTER (the default) */
 void plat_usb_audio_full(int on);
+/* USB audio with the app's own channels (fm1.toml usb_audio_channels) and usb_audio_stereo = true: on, the FM-1 presents
+ * itself as a plain stereo input, the master alone at 44.1 or 48 kHz as the host asks (for the hosts that take no other:
+ * phones); off (the default), with all its channels at 44.1. A change while a computer is connected takes the FM-1 off
+ * USB and back within a second, MIDI too. In app_init for the first time, then the main loop, as often as you like;
+ * ignored while the FM-1 is a disk or a USB host. plat_usb_ch gives NULL while on. Without the key, nothing */
+void plat_usb_audio_stereo(int on);
 /* USB audio output as the app's input (an app with #define APP_USB_ROUTE in app.h; usb_audio_out): on, the computer's
  * audio is the app's to use (a synth's external input: through its filter and amplifier) and no longer plays after it;
  * off (the default), it plays at MASTER and plat_usb_play_gain after the app's render. Read once a render: a change
@@ -975,7 +1055,7 @@ int plat_disk_poll(void);                              /* main loop: serve the c
 uint32_t plat_disk_idle_ms(void);                      /* since the computer's last command */
 
 /* A microSD card (fm1.toml sd = true: FM1B_SD; device/sd.c on felucca-bsp's fm1_sd_hw.h, the file system lib/sd_fs.c):
- * the m-card board on the FM-1 (github.com/jvitkauskas/m-card), on the LCD's SPI1. SDSC, SDHC and SDXC cards; FAT12,
+ * the m-card board on the FM-1 (github.com/tidelands/m-card), on the LCD's SPI1. SDSC, SDHC and SDXC cards; FAT12,
  * FAT16 and FAT32 through FatFs (lib/fatfs, ChaN's: "ff.h", f_open, f_read, ... on the drive ""), mounted by
  * plat_sd_start. Main loop only (from app_ui_init on: the screen set up), as the screen it shares the bus with: every
  * call blocks until it's done (a sector at
@@ -1002,12 +1082,35 @@ int plat_sd_read(uint32_t sector, void *buf, uint32_t n);         /* n sectors i
                                                                     * plat_sd_write feed the watchdog: one FatFs call
                                                                     * may be thousands of them */
 int plat_sd_write(uint32_t sector, const void *buf, uint32_t n);  /* n sectors from buf: 0 or SD_E_* */
+/* the kinds of a failed transfer (plat_sd_info why[]): only a damaged block (a CRC error) steps the clock down */
+enum { SD_WHY_TOKEN, SD_WHY_SILENT, SD_WHY_GARBLED, SD_NWHY };   /* an error token; no block within SD_SILENT_MS
+                                    * (the card busy); a start token misread (neither 0xFE nor an error token: the
+                                    * signal, as a CRC error). The rest of the retries: a command refused, a run's end
+                                    * refused */
 typedef struct {
     uint32_t sectors, khz;          /* the size; SPI1's clock for the card now (it steps down after errors) */
     uint32_t crc_errors, retries, timeouts;   /* since power-on: blocks damaged, transfers tried again, waits given up */
+    uint32_t why[SD_NWHY];          /* since power-on, each failure by its kind (SD_WHY_*; CRC errors above) */
+    uint8_t token;                  /* the last error token the card sent (0: none yet) */
     uint8_t hc, dma, ver;           /* SDHC / SDXC; reads by DMA (else byte by byte); the card's spec, 1 or 2 */
+    uint8_t hs;                     /* 1: the card in High Speed (CMD6), its data on the rising edge */
+    uint32_t slow_us, slow_ms;      /* the longest card session since power-on (us, to the ms), and when (plat_ms) */
+    uint32_t lend_us, lend_ms;      /* the longest the LCD waited for the card to give SPI1 back, and when */
+    uint32_t stops, stop_late, stop_bad, stop_raw;   /* CMD12s: all; answered a byte late or more; answered badly
+                                                      * (and the last four such answers) */
 } plat_sd_info_t;
 void plat_sd_info(plat_sd_info_t *i);
+/* FatFs's reads of one sector answered from memory the app lends (word-aligned; bytes / 520 sectors, at most 16:
+ * each sector's 8 B of tags in it too), the least
+ * recently used giving way; writes go to the card and to the copy. For a stretch of many small reads (the card's
+ * start: its FAT and folders read again and again through FatFs's one window): the app lends, works, then calls
+ * plat_sd_cache(0, 0) and has its memory back. A card stopped ends it too. Only FatFs's reads and writes go
+ * through it: the app's own sector writes (plat_sd_write, the streams) must not change a sector it holds meanwhile.
+ * plat_sd_cache_stats: the single-sector reads asked for since the start, and how many it answered */
+void plat_sd_cache(void *mem, uint32_t bytes);
+void plat_sd_cache_stats(uint32_t *hits, uint32_t *reads);
+int plat_sd_bench(uint32_t lba, uint32_t k, int hw, uint32_t *o);   /* a test build's (FM1B_SD_PROF): k blocks read,
+                                                                     * each phase's time added to o[10] (sd.c) */
 /* streams, for an app that moves many blocks a few at a time from its main loop (samples played from the card, a
  * recording): one open at a time; any other card call (plat_sd_read, FatFs) ends it first. A read keeps the bus the
  * card's between its calls (the screen waits) until the LCD's next transfer, which ends it: the next
@@ -1030,7 +1133,8 @@ int plat_sd_close(void);                               /* the stream ended (a wr
                                                         * SD_E_* */
 /* fm1.toml sd_read_ahead = N: a read's blocks taken in SPI1's interrupt, up to N ahead of plat_sd_read_next, so the
  * card streams on while the render holds the main loop up (the calls above unchanged). For a console: */
-void plat_sd_ahead(uint32_t *c);                       /* c[4]: interrupts, blocks, runs, runs ended by an error */
+void plat_sd_ahead(uint32_t *c);                       /* c[5]: interrupts, blocks, runs, runs ended by an error,
+                                                        * stale interrupts dropped */
 /* the card as a USB drive (with fm1.toml msc = true: disk mode): plat_disk_mode(plat_sd_disk()) (0: not started), then
  * plat_sd_disk_poll() from the main loop (APP_LOOP) in place of plat_disk_poll, with the same answers. Its files are
  * unmounted meanwhile (the computer owns them): plat_disk_mode(0) and plat_sd_start() to have them back. Reads run
@@ -1038,6 +1142,22 @@ void plat_sd_ahead(uint32_t *c);                       /* c[4]: interrupts, bloc
  * APP_SD_DISK_RA (32) + APP_SD_DISK_WB (32) blocks of the pool: 32 KiB */
 const plat_disk_t *plat_sd_disk(void);
 int plat_sd_disk_poll(void);
+/* a USB drive as the card (fm1.toml usb_drive = true: FM1B_USB_DRIVE; it brings usb_host): a USB stick or a card
+ * reader on the USB port (an OTG cable that powers it: the FM-1 gives the port no power) in place of the m-card. The
+ * plat_sd_* calls above, FatFs and the streams, go to the drive selected; plat_sd_info stays the m-card's. Selecting
+ * the USB drive makes the port a host (as plat_usb_host(1): no computer meanwhile, no USB audio, MIDI or disk mode),
+ * the m-card a device again. Either way the card is let go first (plat_sd_stop): plat_sd_start to use the new one.
+ * The USB drive's reads wait on the main loop as the m-card's do (a block ~0.5 ms); a drive found or lost is
+ * USBH_MSG_DRIVE / USBH_MSG_LOST (plat_usb_host_msg). Host: "usbdrive FILE" / "usbdrive out" in a script, or
+ * FM1B_USB_IMAGE */
+enum { PLAT_DRIVE_MCARD, PLAT_DRIVE_USB };
+void plat_drive_select(int drive);                    /* main loop */
+int plat_drive(void);                                 /* the one selected */
+int plat_drive_usb(void);                             /* 1: a USB drive is connected and taken (the port a host) */
+void plat_drive_stats(uint32_t *v);                   /* a test build's (FM1B_SD_PROF): v[9] the USB drive's commands,
+                                                       * stream blocks, SD_E_BUSY, resets, stalls, drives lost, the
+                                                       * longest a block held the caller and its first packet took
+                                                       * (fm1_ticks, 24 a us), stream errors (device/usbdisk.c) */
 
 /* code loaded at run time (fm1-ripple's currents: plug-ins copied from its disk into the pool and run there): the
  * guard's RAM code window (felucca-bsp fm1_guard.h, normally .ram_text alone) widened from .ram_text up to end, so
@@ -1071,7 +1191,7 @@ uint32_t plat_cpu2_stack(void);        /* how deep its stack (2816 B; fm1.toml c
  * through a pointer, as any flash function. Device: the core's number register (felucca-bsp's fm1_cnum); host: 1
  * while the simulated second core runs a job (an app with APP_HOST_CPU2 has its own) */
 uint32_t plat_core(void);
-/* Cache RAM (fm1.toml cache_ram_ways = 2, 4 or 7: FM1B_CACHE_RAM; felucca-bsp's chip/fm1_cache_ram.h): that many of the
+/* Cache RAM (fm1.toml cache_ram_ways = 2, 4, 6 or 7: FM1B_CACHE_RAM; felucca-bsp's chip/fm1_cache_ram.h): that many of the
  * data cache's 8 ways of 4 KiB used as RAM at 0x01F28000, set and tested at the start before anything else runs; a
  * failed test puts the cache back and gives 0 bytes. Objects the app places there itself (section .cache_ram, NOLOAD:
  * zeroed by the test, never RAM after a failure) come first; base is what is left after them, for the app's own use
@@ -1125,13 +1245,15 @@ int app_stats_quiet(void);
  *   APP_BOOT        void app_boot(void)           once, after the platform is up, before app_ui_init (a radio)
  *   APP_LOOP        void app_loop(void)           every pass of the main loop (a radio's tasks)
  *   APP_YIELD       void app_yield(void)          from plat_yield, inside long work
+ *   APP_BLE_AUX     void app_ble_aux_rx(const uint8_t *d, uint32_t n)   a Bluetooth MIDI device's own settings service
+ *                   (plat_ble_aux_*, above), about 900 B of RAM: its notifications. The radio's interrupt: short
  *   APP_BLE_PEERS   app_ble_scan_report, app_ble_device_keys   the devices one by one (plat_ble_connect_peer, above):
  *                   each advertising report a scan hears, a pairing's keys
  *   APP_OVERLOAD    void app_overload(void)       the render took over 90 % of its time (shed voices)
  *   APP_SPLASH      void app_splash(void)         the first screen at boot, instead of the name
  *   APP_GAIN(m)     the render's gain from MASTER's position m (0..4096; default the square, m * m >> 12)
  *   APP_BATTERY_RAW (no function) plat_battery_raw and plat_battery_charging are built (the battery's reading, for
- *                   an app's own volts; whether 5 V is on the supply and the chip's charger runs)
+ *                   an app's own volts; the charging state, -1 on the FM-1)
  *   APP_CPU_KHZ     (no function) plat_cpu_khz is built (the CPU's clock)
  *   APP_CPU_396     int app_cpu_396(void)        at the start, once, before the platform's set-up (the store readable:
  *                   plat_store_head): 1 = run the CPU at 396 MHz instead of the stock 360 (the app's saved setting; fm1.toml
@@ -1148,7 +1270,8 @@ int app_stats_quiet(void);
  *                   (p: the bytes between F0 and F7); 1 = the app's. Its answers: plat_sysex_send. Main loop
  *   APP_SYSEX_BYTE  void app_sysex_byte(uint8_t b)   every byte of a SysEx from USB, F0 and F7 too (realtime bytes
  *                   left out; another status inside ends the frame, unseen here), as it comes: an app's own frames longer
- *                   than APP_SYSEX's (640 bytes between F0 and F7; a DX7 bank is 4104). In the USB interrupt: keep it short
+ *                   than APP_SYSEX's (640 bytes between F0 and F7; a DX7 bank is 4104). In the USB interrupt: keep it short.
+ *                   A frame it has recognised it can keep for itself with plat_sysex_take() (above)
  *   APP_USB_CMD     void app_usb_cmd(const uint8_t *d, uint32_t n)   a frame in the update's framing (above). Main loop
  *   APP_USB_HOST_NAME (no function) plat_usb_host_name is built (the USB host reads the device's product string)
  *   APP_REDRAW      void app_redraw(void)        draw the whole screen again at the next frame (the mirror lost a part)
@@ -1205,6 +1328,20 @@ int app_stats_quiet(void);
  * and these: int app_backup_playing(void) (1: no restore now, STOP FIRST), void app_backup_flush(void) (what is not
  * saved yet, saved: a backup starts), void app_backup_hold(int on) (no saving while a backup streams),
  * void app_backup_restored(void) (everything from the flash again)
+ * APP_BACKUP_ELSEWHERE (optional, app.h): objects the app keeps somewhere else (LOOM-8's card build: the projects
+ * not open, on the SD card), with these three: int app_backup_get(uint32_t obj, uint32_t *len, uint32_t *crc) (1: the
+ * app's, its length (0: absent) and CRC-32; 0: the flash's, as ever; -1: the app's but out of reach now: left out of the
+ * backup, and a restore of it leaves the object as it is, so objects that belong together are all left out or none;
+ * -2: it can't be read, the backup fails); int app_backup_read(uint32_t obj, uint32_t off, void *dst, uint32_t n) (0 = ok: n bytes of it from off);
+ * int app_backup_put(uint32_t obj, const void *src, uint32_t len) (a restore's pooled object: 1 the app staged it,
+ * its flash copies are erased at the commit, and the app makes it current in app_backup_restored; 0 the flash's; < 0
+ * failed). A restore refused or failed calls no app_backup_restored: the app drops what it staged (app_ui_init)
+ *
+ * The card's files over USB (fm1.toml card_files = true: device/files.c): APP_CARD_FILES_LEND (optional, app.h): the app
+ * gives the card's sector cache memory while a computer reads or writes files (plat_sd_cache: the folders and the FAT
+ * read again for every file opened otherwise, ~30 ms a file in a folder of a few hundred), with void
+ * app_card_files_lend(void), called by each request (main loop): the memory lent if it isn't yet, and taken back by the
+ * app itself once the requests have stopped (a second or two)
  *
  * Companion services over USB (fm1.toml companion = true: FM1B_COMPANION 1, device/companion.c; docs/COMPANION.md,
  * tools/fm1_companion.py): a computer asks what the firmware is and has (the platform services built, APP_NAME,
@@ -1216,14 +1353,18 @@ int app_stats_quiet(void);
  * is on and the app sets none). With either kind of file, int app_file_busy(void) (1: no write or delete now).
  * Files that are not store objects come after them (APP_FILES): int app_file(i, plat_file_info_t *f) (file i: 0 = there, -1 past the last), app_file_read(i,
  * off, dst, n), app_file_begin(i, size), app_file_write(i, off, src, n) (in order), app_file_commit(i, size, crc) (all
- * of it came, its CRC-32 checked: make it current), app_file_delete(i) (0 = done each), app_file_busy() (1: no write or
- * delete now, playing). The name app_file gives stays valid until its next call. APP_FILE_COUNT (optional): uint32_t
+ * of it came, its CRC-32 checked: make it current), app_file_delete(i) (0 = done each; APP_FILE_READ_BUSY (optional):
+ * app_file_read's 1 is not now, the read or sum answered busy), app_file_busy() (1: no write or delete now, playing). The name app_file gives stays valid until its next call. APP_FILE_COUNT (optional): uint32_t
  * app_file_count(void), how many files there are, for an app whose app_file is costly (each request asks it once
  * then, not once a file). plat_file_* (above) keeps a file in the data area for an app that has nowhere else.
  * Its parameters (APP_PARAMS; APP_PARAM_MAX the most, 64 by default): int app_param(i, plat_param_t *p) (parameter i: 0
  * = there, -1 past the last), const char *app_param_group(g) (0 past the last), int32_t app_param_get(i),
- * int32_t app_param_set(i, v) (v within min .. max; -> the value now). Main loop: a value the render reads is shared
- * as the app's own UI shares it */
+ * int32_t app_param_set(i, v) (v within min .. max; -> the value now). APP_PARAM_EPOCH n (optional): uint32_t
+ * app_param_epoch(void), a new number when the parameters from index n on changed meaning (another engine's): watching
+ * takes them anew, none sent as a change. APP_PARAM_COUNT and APP_PARAM_FIND (optional): uint32_t
+ * app_param_count(void) and int app_param_find(uint32_t id) (its index, -1 none), for an app whose app_param is costly
+ * (a request asks them once, not each parameter in turn; with the count, watching describes only what changed). Main
+ * loop: a value the render reads is shared as the app's own UI shares it */
 
 /* The SMK-37 (fm1.toml board = "smk37": PLAT_SMK37 1; PLAT_SMK37_MODEL 1 Pro, 2 Elite, 3 MKE-P37, PLAT_SMK37_MODEL_NAME
  * "Pro" / "Elite" / "MKE"; felucca-bsp boards/smk37/). The FM-1's controls above work as on the FM-1: plat_keys the

@@ -8,7 +8,13 @@ extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end
 extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
 extern uint32_t _spare_start[], _spare_end[];
 extern uint8_t _app_xip_end[];
+#if FM1B_BOOT_UPKR
+#include "boot_upkr.h"
+#define BOOT_SCRATCH_WORDS ((BOOT_UPKR_PROBS + 3u) / 4u)
+#else
 #include "boot_lzma.h"
+#define BOOT_SCRATCH_WORDS ((BOOT_LZMA_PROBS + 1u) / 2u)
+#endif
 
 /* --------------------------------------------------------------- audio --- */
 /* HALF_FRAMES (unity.c, from APP_BLOCK): the I2S half buffer, 256 frames = 5.8 ms at 44.1 kHz by default */
@@ -54,6 +60,7 @@ static int bta_frame(const uint8_t *p, uint32_t n);
 #if FM1B_BLE_OWN && FM1B_BLE_CENTRAL
 static int dev_frame(const uint8_t *p, uint32_t n);   /* bt_own_central.c */
 #endif
+#include "batt_filter.h"                           /* the battery's slow average (plat_battery_raw) */
 #include "update_begin.h"                          /* the app's stop before an update, PLAT_UPDATE_BEGIN_MS at most */
 #if FM1B_BT_AUDIO
 static volatile uint8_t bta_streamed;               /* the last render went to Bluetooth (plat_bta_streams) */
@@ -161,6 +168,11 @@ static void render_block(int32_t *o)                /* ALNK0: one half, measured
                                                      * FM1B_AUDIO_ASIDE 0 (the default): straight into the DMA's half */
 #endif
 
+#if FM1B_BT_AUDIO && FM1B_AUDIO_ASIDE && FM1B_AUDIO_AHEAD
+#include "bt_catch.c"                               /* the halves missed, made up for Bluetooth audio */
+static bt_catch_t bta_catch;
+#endif
+
 void fm1_alnk0_irq(void)                            /* via isr_alnk0 (hal/fm1_isr.S) */
 {
     uint8_t p = fm1_audio_pending();
@@ -169,6 +181,7 @@ void fm1_alnk0_irq(void)                            /* via isr_alnk0 (hal/fm1_is
         uint32_t half = fm1_audio_free_half();
 #if FM1B_AUDIO_ASIDE && FM1B_AUDIO_AHEAD
         uint32_t ok;
+        const uint32_t at = fm1_ticks();
         fm1_audio_ack_half();
         ok = audio_commit(half);                    /* the block rendered last time */
         render_block(aside);                        /* the next: one running past its half leaves the next half
@@ -180,6 +193,20 @@ void fm1_alnk0_irq(void)                            /* via isr_alnk0 (hal/fm1_is
                                                      * gets its time. Lateness never passes a block, so the main loop
                                                      * waits at most while the load stays just under 100 %: 0.6 s at
                                                      * 99 %, the watchdog's ~8 s far off) */
+#if FM1B_BT_AUDIO
+        bt_catch_block(&bta_catch, at, HALF_FRAMES * 544u, bta_streamed);
+#if FM1B_BT_STATS
+        if (bta_catch.on && !bta_catch.learn && (int32_t)(at - bta_catch.t) > (int32_t)(bta_owed * HALF_FRAMES * 544u))
+            bta_owed = (at - bta_catch.t) / (HALF_FRAMES * 544u);
+#endif
+        if (bt_catch_due(&bta_catch, at, fm1_ticks(), HALF_FRAMES * 544u, (fm1_audio_pending() & FM1_AUDIO_HALF) != 0)) {
+            render_block(aside);                    /* (for the stream: our own output is muted, so aside is zeros
+                                                     * either way) */
+            bta_caught++;
+        }
+#else
+        (void)at;
+#endif
         if (!ok) {
 #elif FM1B_AUDIO_ASIDE
         uint32_t ok;
@@ -220,9 +247,9 @@ static void audio_silence(void)                     /* IRQs off (flash erase): t
 /* a 4 KiB sector of the store or the data area (st_erase, plat_data_erase), main loop only. felucca-bsp's
  * fl_erase4k_sliced: windows of about 1 ms, the interrupts and the render on between them; a part that does not
  * suspend is waited out in one window, abuf silenced by it (FL_ERASE_HELD: plat_flash_held). The render's job on the
- * second core is waited for before the render returns, so the main loop never starts a window under one (the XIP is
- * off in each window). Without FM1B_ERASE_SLICED (the default) each erase is one window with the sound silenced first,
- * inline in st_erase and plat_data_erase, as before */
+ * second core is waited for before each window (cpu2.c cpu2_flash_wait: the XIP is off in it). Without
+ * FM1B_ERASE_SLICED (the default) each erase is one window with the sound silenced first, inline in st_erase and
+ * plat_data_erase, as before */
 static int data_erase(uint32_t off)
 {
     uint32_t took;
@@ -232,17 +259,29 @@ static int data_erase(uint32_t off)
 
 /* ------------------------------------------------------------ timer --- */
 static uint8_t usb_due;
-static uint32_t t5_gap_max, t5_late, t5_run_max;                /* the longest gap between ticks (us), and gaps over 3 ticks
+static uint32_t t5_gap_max, t5_late, t5_run_max, t5_gap_pc;   /* (t5_gap_pc: where the longest gap ended, the code the
+                                                     * tick interrupted: just past what held the interrupts off) */                /* the longest gap between ticks (us), and gaps over 3 ticks
                                                      * (300 us at 10 kHz): the key and light scan held up (the log reads and clears) */
 void fm1_timer5_irq(void)
 {
     static uint32_t sub, t5_prev;
+    uint32_t scan;
     fm1_timer5_ack();
     {
-        uint32_t now = fm1_ticks(), gap = (now - t5_prev) / FM1_TICKS_PER_US;
+        uint32_t now = fm1_ticks(), gap;
+        /* a slower input_hz: the scan not on every tick, nor on the app's */
+        scan = FM1B_T5_SCAN_DIV == 1 || sub % FM1B_T5_SCAN_DIV == FM1B_T5_SCAN_DIV - 1u;
+#if !PLAT_SMK37                                     /* (the SMK's scan is one piece: after this work) */
+        if (scan)
+            fm1_input_tick_begin();                 /* (what follows runs in the dim LEDs' pulse, which would be waited
+                                                     * out otherwise) */
+#endif
+        gap = (now - t5_prev) / FM1_TICKS_PER_US;
         if (t5_prev) {
-            if (gap > t5_gap_max)
+            if (gap > t5_gap_max) {
                 t5_gap_max = gap;
+                t5_gap_pc = fm1_reti();
+            }
             if (gap > FM1B_T5_LATE_US)
                 t5_late++;
         }
@@ -261,20 +300,33 @@ void fm1_timer5_irq(void)
 #endif
         t5_prev = now;
     }
+#if FM1B_BACKLIGHT
+    bl_tick();                                      /* the backlight's brightness (plat_fm1.c plat_backlight) */
+#endif
     fm1b_dbg.timer_irqs++;
     if (fm1b_dbg.in_audio)
         fm1b_dbg.nested++;
-#if FM1B_T5_SCAN_DIV > 1
-    if (sub % FM1B_T5_SCAN_DIV == FM1B_T5_SCAN_DIV - 1u)   /* (a slower input_hz: not on the app's tick) */
-#endif
+    if (scan)
+#if PLAT_SMK37
         fm1_input_tick();
+#else
+        fm1_input_tick_end();
+#endif
+#if FELUCCA_USB_HOST && FELUCCA_USB_HOST_MSC
+    usb_msc_tick();                                 /* a USB drive's packets, nested in the render too (usb_host.c) */
+#endif
 #if PLAT_SMK37 && FM1B_TRS
     trs_out_tick();                                 /* the jack: one byte a tick, never waiting (midi_trs_out.c) */
 #endif
     /* 2 kHz (2.5 at input_hz 5000): all USB SIE traffic lives here. This ISR now nests into the audio render (so the key
      * matrix keeps its rhythm, below); USB shares the MIDI queues with the audio ISR, so a poll that
      * falls inside the render waits for the first tick outside it, as it did before the nesting. */
-    if (sub % FM1B_T5_USB_DIV == 0u) {
+    static uint32_t usb_t;                          /* (when USB was last due) */
+    const uint32_t t_usb = fm1_ticks();
+    if (sub % FM1B_T5_USB_DIV == 0u || t_usb - usb_t >= 500u * FM1_TICKS_PER_US) {   /* (or 0.5 ms on: ticks held up
+                                                     * by a flash window come as one, and every 5th of them was 2 ms
+                                                     * and more apart, USB audio's packets missed, 2026-12-08) */
+        usb_t = t_usb;
         usb_due = 1;
 #if FELUCCA_UAC && FELUCCA_UAC_CH == 2
         /* the USB audio stream cannot wait for the render (one packet per 1 ms frame, a render takes
@@ -299,6 +351,12 @@ void fm1_timer5_irq(void)
         uart_midi_poll();                           /* the TRS jack: same context, same queue */
 #endif
     }
+#if FELUCCA_OTA
+    else
+        usb_sx_tick();                              /* a streamed read (files.c): EP1 at every tick, not the poll's 2 kHz,
+                                                     * in the render too (meanwhile nothing else but the main loop's
+                                                     * pump, with the interrupts off, touches the SIE) */
+#endif
 #ifdef APP_TICK_FAST
     app_tick_fast();                                /* 10 kHz, nested in the render or not (plat_midi_rt) */
     usb_midi_rt_kick();                             /* what plat_midi_rt left while EP1 was busy (felucca-bsp usb.c) */
@@ -335,7 +393,7 @@ void fm1_timer5_irq(void)
 extern void isr_timer5(void);
 
 /* ------------------------------------------------------------- boot --- */
-#define BOOTGUARD_MAGIC 0x42475244u
+#include "bootguard.h"
 struct bootguard_s bootguard __attribute__((section(".noinit")));   /* declared in main.c (ota_commit) */
 
 static void hexs(char *b, uint32_t v)
@@ -590,9 +648,9 @@ static int log_frame(const uint8_t *p, uint32_t n)
     if (n < 3u || p[0] != 0x7Du || p[1] != 0x4Cu || p[2] != 0x47u)
         return 0;
     if (fm1_crash.magic == FM1_CRASH_MAGIC) {
-        const uint32_t v[6] = {fm1_crash.count, fm1_crash.vec, fm1_crash.pc, fm1_crash.rets, fm1_crash.sp,
-                               fm1_crash.uptime_ms};
-        static const char *const L[6] = {"crash n ", " vec ", " pc ", " rets ", " sp ", " ms "};
+        const uint32_t v[9] = {fm1_crash.count, fm1_crash.vec, fm1_crash.pc, fm1_crash.rets, fm1_crash.sp,
+                               fm1_crash.uptime_ms, fm1_crash.emu, fm1_crash.dbg, fm1_crash.psr};
+        static const char *const L[9] = {"crash n ", " vec ", " pc ", " rets ", " sp ", " ms ", " emu ", " dbg ", " psr "};
         uint32_t i;
         q = b;
         for (i = 0; i < 3u; i++) {
@@ -606,6 +664,17 @@ static int log_frame(const uint8_t *p, uint32_t n)
         log_line_send(b);
         q = b;
         for (i = 3; i < 6u; i++) {
+            const char *l = L[i] + 1;
+            while (*l)
+                *q++ = *l++;
+            hexs(q, v[i]);
+            q += 8;
+            *q++ = ' ';
+        }
+        *q = 0;
+        log_line_send(b);
+        q = b;
+        for (i = 6; i < 9u; i++) {            /* (the cause: emu dbg psr, a line of their own) */
             const char *l = L[i] + 1;
             while (*l)
                 *q++ = *l++;
@@ -676,6 +745,37 @@ static int log_frame(const uint8_t *p, uint32_t n)
         }
         *q++ = 'x';
         *q++ = (char)('0' + rails_tries);
+        *q = 0;
+        log_line_send(r);
+    }
+    {   /* the battery's reading (its slow average: plat_fm1.c plat_battery has the bars' limits); 0: none yet */
+        char r[24], *q = r;
+        const char *t = "battery raw ";
+        uint32_t v = (uint32_t)batt_raw, d = 1000u;
+        while (*t)
+            *q++ = *t++;
+        for (; d; d /= 10u)
+            *q++ = (char)('0' + v / d % 10u);
+        *q = 0;
+        log_line_send(r);
+    }
+    {   /* why this boot: the reset's sources (fm1_sys.h fm1_boot: p3 bit0 power-on, 1 VDDIO low, 2 watchdog, 3 VCM,
+         * 4 long press, 5 1.2 V, 6 soft; src bit5 soft) and the watchdog's control */
+        static const char H[] = "0123456789ABCDEF";
+        char r[40], *q = r;
+        const char *t = "reset p3 ";
+        while (*t)
+            *q++ = *t++;
+        *q++ = H[fm1_boot.p3_rst >> 4 & 15u];
+        *q++ = H[fm1_boot.p3_rst & 15u];
+        for (t = " src "; *t; )
+            *q++ = *t++;
+        hexs(q, fm1_boot.rst_src);
+        q += 8;
+        for (t = " wdt "; *t; )
+            *q++ = *t++;
+        *q++ = H[fm1_boot.wdt_con >> 4 & 15u];
+        *q++ = H[fm1_boot.wdt_con & 15u];
         *q = 0;
         log_line_send(r);
     }
@@ -752,13 +852,13 @@ static int log_frame(const uint8_t *p, uint32_t n)
     }
     {
         extern uint32_t lock_max, lock_from;
-        static const char *const L[5] = {"gap ", " late ", " tick ", "lock ", " from "};
-        const uint32_t v[5] = {t5_gap_max, t5_late, t5_run_max, lock_max, lock_from};
+        static const char *const L[6] = {"gap ", " late ", " tick ", "lock ", " from ", " pc "};
+        const uint32_t v[6] = {t5_gap_max, t5_late, t5_run_max, lock_max, lock_from, t5_gap_pc};
         uint32_t i;
         q = b;
-        for (i = 0; i < 5u; i++) {
+        for (i = 0; i < 6u; i++) {
             const char *l = L[i];
-            if (i == 3u) {                           /* two lines: a frame holds ~40 characters */
+            if (i == 3u || i == 5u) {                           /* two lines: a frame holds ~40 characters */
                 *q = 0;
                 log_line_send(b);
                 q = b;
@@ -770,7 +870,7 @@ static int log_frame(const uint8_t *p, uint32_t n)
         }
         *q = 0;
         log_line_send(b);
-        t5_gap_max = t5_late = t5_run_max = lock_max = 0;
+        t5_gap_max = t5_late = t5_run_max = lock_max = t5_gap_pc = 0;
     }
 #if FM1B_BLE
     {
@@ -958,6 +1058,10 @@ static int remote_frame(const uint8_t *p, uint32_t n)
         return 1;
     }
     ack[4] = p[3];
+#if FM1B_WIFI_REMOTE
+    if (wr_lc)
+        return 1;                                    /* (from the Wi-Fi remote: no answer over USB) */
+#endif
     ota_wire_send(ack, sizeof ack);
     return 1;
 }
@@ -1208,17 +1312,28 @@ static void usb_cmd(uint32_t d)
 #endif
 #if FM1B_MIRROR
     if (d == 8u && ota_dec[2] == MR_REQ) {
-        mirror_cmd(ota_dec[6]);                     /* the screen mirrored: on, off, refresh */
+        if (mr_from_usb(ota_dec[6]))                /* (the viewer's link: USB, or USB beside Wi-Fi's) */
+            mirror_cmd(ota_dec[6]);                 /* the screen mirrored: on, off, refresh */
         return;
     }
     if (d == 12u && ota_dec[2] == MR_REMOTE) {
-        mirror_remote(ota_dec + 6);                 /* the host's hands while it mirrors */
+        if (mr_from_usb(-1))
+            mirror_remote(ota_dec + 6);             /* the host's hands while it mirrors */
         return;
     }
 #endif
 #if FM1B_COMPANION
     if (comp_cmd(ota_dec, d))
         return;                                     /* the companion services (companion.c) */
+#endif
+#if FM1B_CARD_FILES
+    {
+        const uint32_t m = cf_cmd(ota_dec[2], ota_dec + 6, d - 7u);   /* the card's files (files.c) */
+        if (m) {
+            bu_frame(ota_dec[2], cf_out, m);
+            return;
+        }
+    }
 #endif
 #ifdef APP_USB_CMD
     app_usb_cmd(ota_dec, d);
@@ -1238,6 +1353,7 @@ static void fm1_fault(const fm1_crash_t *c)
     app_fault(c);                                   /* the app's first (its second core: given up, or this is it) */
 #endif
     fm1_audio_stop();
+    fm1_lcd_backlight(1);                           /* full: the tick that dims it has stopped, perhaps with it dark */
     lcd_fill(0, 0, 240, 240, RGB(160, 0, 0));
     sys_box(0, 8, 240, SYS_S, APP_NAME " CRASH", C_WHITE, 1);
     hexs(b, c->vec);
@@ -1261,7 +1377,7 @@ static void fm1_fault(const fm1_crash_t *c)
     fm1_reboot();
 }
 
-#ifdef APP_RESTART                                  /* (built for an app that asks for it: another's image as it was) */
+#if defined APP_RESTART || FM1B_MAPPS               /* (built for an app that asks for it: another's image as it was) */
 void plat_restart(void)
 {
     app_panic();
@@ -1355,6 +1471,7 @@ static void safe_main(void)
         hexs(b + 3, fm1_crash.pc);
         sys_box(0, 208, 240, SYS_S, b, C_GRAY, 1);
     }
+    fm1_irq_mask(FM1_IRQ_ALNK0);                    /* (no app: the codec keeps playing zeros, no render) */
     fm1_input_init();
     panel_init();
     usb_start();
@@ -1420,12 +1537,109 @@ static void splash(void)                           /* the app's (APP_SPLASH), or
     lcd_sync();
 }
 
+#if FM1B_MAPPS
+/* An m-app in the firmware's place (lib/mapp.h, docs/MAPPS.md): mapp_call leaves its name here and restarts, and that
+ * start, once, loads the app's BOOT.APP and jumps to it. The contract is m-bootloader's docs/SPEC.md 11.8: a
+ * flat file for MAPP_AT with an 8-byte trailer, entered as a C function with the LSB clock in MHz, the interrupts and
+ * the watchdog off. An app with the m-apps kit's header is entered as m-apps' launcher does it, told its folder
+ * (m-apps' kit/app.rs, AppLaunch), where it finds its call. The card's code and its memory are below MAPP_AT and the stack above MAPP_TOP. An app that can't
+ * be loaded: the firmware starts, and mapp_reply says it was silent. */
+#define MAPP_AT 0x01C30000u
+#define MAPP_TOP 0x01C74000u                        /* (_guard0: the stacks from there up, in use while it loads) */
+#define MAPP_SP 0x01C0A000u                         /* the caller's stack an app returns on: the firmware's .data, done with */
+#define MAPP_LSB 60u
+#define MAPP_GO 0x4D415050u
+static struct { uint32_t magic; char app[MAPP_APP]; } mapp_go __attribute__((section(".noinit")));
+/* what the app is told of its folder: "LNCH", format 1, the folder's first cluster, its name (8.3, padded) */
+static struct { char magic[4]; uint8_t format, rsv[3]; uint32_t folder; char name[8]; } mapp_launch;
+
+void plat_mapp_start(const char *app)
+{
+    uint32_t i;
+    for (i = 0; i < sizeof mapp_go.app; i++)
+        mapp_go.app[i] = 0;
+    for (i = 0; app[i] && i < MAPP_APP - 1u; i++)
+        mapp_go.app[i] = app[i];
+    mapp_go.magic = MAPP_GO;
+    plat_restart();
+}
+
+static int mapp_load(const char *app, uint32_t *entry)   /* 0 = loaded; entry: where to go in */
+{
+    uint8_t *const to = (uint8_t *)MAPP_AT;
+    char path[MAPP_PATH];
+    FIL f;
+    UINT n;
+    uint32_t size, at;
+    if ((uint32_t)(uintptr_t)_bss_end > MAPP_AT || (uint32_t)(uintptr_t)_rt_end > MAPP_SP - 1024u)
+        return -1;                                  /* (this build's own memory in the way) */
+    if (mapp_path(app, "BOOT.APP", path) || plat_sd_start() != 0 || f_open(&f, path, FA_READ) != FR_OK)
+        return -2;
+    size = (uint32_t)f_size(&f);
+    if (size < 16u || size > MAPP_TOP - MAPP_AT)
+        return -3;
+    for (at = 0; at < size; at += n) {
+        fm1_wdt_feed();
+        if (f_read(&f, to + at, size - at > 16384u ? 16384u : (UINT)(size - at), &n) != FR_OK || !n)
+            return -4;
+    }
+    f_close(&f);
+    size -= 8u;                                     /* the trailer: "APP1", a CRC16, the board (0 any, 1 FM-1), format 1 */
+    if (to[size] != 'A' || to[size + 1u] != 'P' || to[size + 2u] != 'P' || to[size + 3u] != '1' || to[size + 6u] > 1u ||
+        to[size + 7u] != 1u || sd_crc16(to, size) != (uint16_t)(to[size + 4u] | to[size + 5u] << 8))
+        return -5;
+    *entry = MAPP_AT;
+    at = *(const uint32_t *)(to + 12);              /* the kit's header, at 4: "MAPP", format 1, the way in with a folder */
+    if (to[4] == 'M' && to[5] == 'A' && to[6] == 'P' && to[7] == 'P' && to[8] == 1u && !(at & 3u) && at >= MAPP_AT &&
+        at < MAPP_AT + size) {
+        DIR d;
+        mapp_path(app, "", path);
+        if (f_opendir(&d, path) != FR_OK)
+            return -6;
+        mapp_launch.folder = d.obj.sclust;
+        f_closedir(&d);
+        for (uint32_t i = 0; i < 8u; i++)
+            mapp_launch.name[i] = *app ? *app++ : ' ';
+        for (uint32_t i = 0; i < 4u; i++)
+            mapp_launch.magic[i] = "LNCH"[i];
+        mapp_launch.format = 1;
+        *entry = at;
+    }
+    return 0;
+}
+
+static void mapp_boot(void)                         /* fm1_main, the screen and the card's bus set up, no interrupt yet */
+{
+    if (mapp_go.magic != MAPP_GO)
+        return;
+    mapp_go.magic = 0;                              /* (once, whatever comes) */
+    if (safe_mode)
+        return;
+    uint32_t entry;
+    mapp_go.app[MAPP_APP - 1u] = 0;
+    fm1_audio_stop();
+    mapp_early = 1;
+    if (mapp_load(mapp_go.app, &entry) == 0) {
+        plat_sd_stop();
+        bootguard.pending = 0;                      /* (not a failed start) */
+        (void)irq_save();
+        fm1_guard_off();
+        fm1_wdt_stop();
+        fm1_ram_app_enter(entry, MAPP_SP, MAPP_LSB, (uint32_t)(uintptr_t)&mapp_launch);   /* (it doesn't come back) */
+    }
+    plat_sd_stop();
+    mapp_early = 0;
+    bootguard.pending = 0;
+    fm1_reboot();                                   /* (the pool was loaded over: a clean start) */
+}
+#endif
+
 static void fm1_main(void)
 {
 #if !PLAT_SMK37
     int32_t knob = 512 * 16;
     uint32_t batt_t = 0;                            /* (the battery's last reading, fm1_ms) */
-    uint32_t supply_t = 0;                          /* (the supply's: plat_battery_charging) */
+    int32_t batt_acc = 0;                           /* (batt_filter's sum) */
 #endif
     uint32_t last_frame = 0;
     int took;                                       /* a SysEx frame taken this pass (not the updater's) */
@@ -1489,7 +1703,15 @@ static void fm1_main(void)
 #endif
         }
     }
+    audio_init();                                   /* the codec clocked at once, playing zeros (the DMA loops abuf; its
+                                                     * interrupt waits for fm1_irq_enable_all, after app_init): its
+                                                     * first clocks hundreds of ms later, after the screen and the
+                                                     * app's start, could pop even at MASTER 0 (fm1-loom#101; the
+                                                     * idea from JamesOS) */
     lcd_init();
+#if FM1B_MAPPS
+    mapp_boot();                                    /* an m-app in the firmware's place, if it was asked for */
+#endif
     palette_set(APP_PALETTE);
     splash();
     if (fm1b_dbg.magic != DBG_MAGIC) {
@@ -1557,7 +1779,6 @@ static void fm1_main(void)
 #if FM1B_CPU2
     cpu2_booting = 0;
 #endif
-    audio_init();
 #if FM1B_USB_NET
     usb_net_boot();                                 /* the network adapter's MAC, before a computer reads it */
 #endif
@@ -1634,21 +1855,16 @@ static void fm1_main(void)
 #endif
             batt_t = fm1_ms;
             if (b > 0)
-                batt_raw = batt_raw ? batt_raw + (b - batt_raw) / 16 : b;
+                batt_raw = batt_filter(&batt_acc, b);
         }
-#ifdef APP_BATTERY_RAW
-        if (fm1_ms - supply_t >= 500u) {            /* the supply: 5 V and the charger (plat_battery_charging) */
-            uint32_t f = irq_save();
-            plat_supply_read();
-            irq_restore(f);
-            supply_t = fm1_ms;
-        }
-#endif
 #endif
         fm1b_dbg.stage = 2;                         /* (breadcrumbs: where a watchdog reset found the loop) */
         ble_poll();                                 /* Bluetooth's tasks, once started */
 #if FM1B_WIFI
         wifi_poll();                                /* WiFi's tasks, once on */
+#endif
+#if FM1B_WIFI_REMOTE
+        wr_poll();                                  /* the Wi-Fi remote: its port, a pairing code shown (wifi_remote.c) */
 #endif
         fm1b_dbg.stage = 3;
 #ifdef APP_LOOP
@@ -1663,6 +1879,10 @@ static void fm1_main(void)
             uint32_t n;
             took = 0;
             waiting = ota_frame_get(&p, &n);
+#if FM1B_WIFI_REMOTE && defined APP_SYSEX
+            if (waiting)
+                nx.usb_seen = fm1_ms | 1u;           /* (USB spoke, before the takers run: their answers back to it) */
+#endif
             if (waiting && (ann_frame(p, n, fm1_ms) || log_frame(p, n) || CL_REQUEST(p, n) ||
                                           DS_REQUEST(p, n) || remote_frame(p, n)
 #if FM1B_WIFI
@@ -1680,8 +1900,43 @@ static void fm1_main(void)
                                           )) {
                 ota_frame_done();
                 took = 1;
+#if FM1B_BLE_REMOTE
+                br.usb_seen = fm1_ms | 1u;           /* (USB's remote spoke: the screen reader's lines back to it) */
+#endif
             }
         }
+#if FM1B_BLE_REMOTE
+        {   /* a frame from the computer's Bluetooth link (ble_remote.h): the same takers as USB's but the updater, its
+             * answers back over the link */
+            const uint8_t *p;
+            uint32_t n;
+            if (br_frame(&p, &n)) {
+                br.route = 1;
+                (void)(ann_frame(p, n, fm1_ms) || log_frame(p, n) || CL_REQUEST(p, n) || DS_REQUEST(p, n) ||
+                       remote_frame(p, n)
+#ifdef APP_SYSEX
+                       || app_sysex(p, n)
+#endif
+                       );
+                br.route = 0;
+                br_done();
+            }
+        }
+#endif
+#if FM1B_WIFI_REMOTE && defined APP_SYSEX
+        if (!waiting) {                             /* a Wi-Fi peer's frame, when no USB one waits: the app's only (the
+                                                     * platform's own readouts and the updater stay on USB); its
+                                                     * answers back to the peer (net_sysex.c) */
+            const uint8_t *p;
+            uint32_t n;
+            if (nx_take(&p, &n)) {
+                nx.route = 1;
+                (void)app_sysex(p, n);
+                nx.route = 0;
+                nx_done();
+            }
+        }
+#endif
         fm1b_dbg.stage = 4;
         if (waiting && !took)                       /* (only the frame none took: with none waiting at the look above, one that
                                                      * came in since would be the updater's and dropped, unseen by the app) */
@@ -1691,6 +1946,7 @@ static void fm1_main(void)
         bu_step();                                  /* a backup streaming to the host */
 #endif
 #if FM1B_MIRROR
+        mr_net_poll();                              /* a viewer's request on Wi-Fi (mirror_wifi.c) */
         mirror_step();                              /* the screen mirrored: input reports, redraws, timeouts */
 #endif
 #if FM1B_COMPANION
@@ -1739,25 +1995,32 @@ static void fm1_main(void)
     }
 }
 
-/* one boot-packed load image at rec (tools/boot_pack.py: magic, packed bytes, raw bytes, 0, the stream) into start .. end;
+/* one boot-packed load image at rec (tools/boot_pack.py: magic, packed bytes, raw bytes, CRC16 or 0, the stream) into start .. end;
  * the next record. The decoder's tables in the pool (cleared after, unused before). After Melodee's (main.c boot_image,
  * Kerem Kilic and Charles Vestal; with permission) */
 static __attribute__((noinline)) const uint32_t *boot_image(const uint32_t *rec, uint32_t *start, uint32_t *end)
 {
     uint32_t bytes = (uint32_t)((uintptr_t)end - (uintptr_t)start), packed;
-    if ((uintptr_t)(rec + 4) > (uintptr_t)_app_xip_end || rec[0] != BOOT_LZMA_MAGIC || rec[2] != bytes || rec[3] != 0)
+    if ((uintptr_t)(rec + 4) > (uintptr_t)_app_xip_end || rec[2] != bytes)
         fm1_enter_uboot();
     packed = rec[1];
-    if (packed > (uintptr_t)_app_xip_end - (uintptr_t)(rec + 4) ||
+    if (packed > (uintptr_t)_app_xip_end - (uintptr_t)(rec + 4))
+        fm1_enter_uboot();
+#if FM1B_BOOT_UPKR
+    if (rec[0] != BOOT_UPKR_MAGIC ||
+        !boot_upkr((uint8_t *)start, bytes, (const uint8_t *)(rec + 4), packed, (uint8_t *)_pool_start, rec[3]))
+#else
+    if (rec[0] != BOOT_LZMA_MAGIC || rec[3] != 0 ||
         !boot_lzma((uint8_t *)start, bytes, (const uint8_t *)(rec + 4), packed, (uint16_t *)_pool_start))
+#endif
         fm1_enter_uboot();
     return rec + 4 + (packed + 3u) / 4u;
 }
-_Static_assert(BOOT_LZMA_PROBS * 2u <= 65536u, "the boot decoder's tables fit the pool (its least, 64 KB)");
+_Static_assert(BOOT_SCRATCH_WORDS * 4u <= 65536u, "the boot decoder's tables fit the pool (its least, 64 KB)");
 
 void fm1_cstart(void)
 {
-    uint32_t *s, *d, p3, src, wdt;
+    uint32_t *d, p3, src, wdt;
 #if FM1B_CPU2
     fm1_cpu1_stop();                                /* a second core that a reset left running would read the RAM
                                                      * cleared below: held (registers only) */
@@ -1774,19 +2037,8 @@ void fm1_cstart(void)
     src = fm1_boot.rst_src;
     wdt = fm1_boot.wdt_con;
     fm1_wdt_arm(0x0D);
-    if (bootguard.magic != BOOTGUARD_MAGIC) {
-        bootguard.magic = BOOTGUARD_MAGIC;
-        bootguard.failed = 0;
-        bootguard.pending = 0;
-    }
-    if (bootguard.pending)
-        bootguard.failed++;
-    bootguard.pending = 1;
-    if (bootguard.failed >= 4u) {                   /* safe mode failed too: the chip's own update mode */
-        bootguard.failed = 0;
-        bootguard.pending = 0;
+    if (bootguard_start(&bootguard) >= BOOTGUARD_UBOOT)   /* safe mode failed too: the chip's own update mode */
         fm1_enter_uboot();
-    }
     p3 |= (bootguard.failed >= 2u) << 8;            /* two failed boots: safe mode (kept past the .bss clear) */
     fm1_irq_init();
     for (d = _bss_start; d < _bss_end; d++)
@@ -1794,19 +2046,23 @@ void fm1_cstart(void)
     for (d = _spare_start; d < _spare_end; d++)     /* (NOINIT's spare room: zeroed as .bss, the records kept) */
         *d = 0;
     uint32_t *pool_dirty_end = _pool_end;           /* (where the boot decoder's tables may have left the RAM dirty) */
-    if (_rt_load[0] == BOOT_LZMA_MAGIC) {
-        /* the load images boot-packed (fm1.toml boot_pack, tools/boot_pack.py), .ram_text's then .data's, the decoder's
-         * tables in the pool, cleared after; one that does not unpack exactly: update mode */
-        const uint32_t *at = boot_image(_rt_load, _rt_start, _rt_end);
-        (void)boot_image(at, _data_start, _data_end);
-        if (_pool_start + (BOOT_LZMA_PROBS + 1u) / 2u > pool_dirty_end)   /* (a pool smaller than the tables: they run on
-                                                                          * into the packed SRAM's free part) */
-            pool_dirty_end = _pool_start + (BOOT_LZMA_PROBS + 1u) / 2u;
-    } else {
+#if !FM1B_BOOT_UPKR
+    if (_rt_load[0] != BOOT_LZMA_MAGIC) {
+        uint32_t *s;
         for (s = _data_load, d = _data_start; d < _data_end; s++, d++)
             *d = *s;
         for (s = _rt_load, d = _rt_start; d < _rt_end; s++, d++)
             *d = *s;
+    } else
+#endif
+    {
+        /* the load images boot-packed (fm1.toml boot_pack, tools/boot_pack.py), .ram_text's then .data's, the decoder's
+         * tables in the pool, cleared after; one that does not unpack exactly: update mode */
+        const uint32_t *at = boot_image(_rt_load, _rt_start, _rt_end);
+        (void)boot_image(at, _data_start, _data_end);
+        /* A small pool may borrow the free SRAM immediately after it. */
+        if (_pool_start + BOOT_SCRATCH_WORDS > pool_dirty_end)
+            pool_dirty_end = _pool_start + BOOT_SCRATCH_WORDS;
     }
     for (d = _pool_start; d < pool_dirty_end; d++)
         *d = 0;
