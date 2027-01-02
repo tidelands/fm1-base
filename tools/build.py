@@ -147,6 +147,10 @@ APP_DIR holds the app (app.h, app.c, its sources) and its fm1.toml:
   usb_host = true            the USB port as a MIDI host when the app asks (FM1B_USB_HOST: felucca-bsp's
                              FELUCCA_USB_HOST, docs/USB_HOST.md; plat_usb_host in plat.h): a USB-MIDI controller or
                              synth, directly or behind one powered hub (the FM-1 gives no power). Boot is a device
+  usb_host_devs = 2          with usb_host: two devices behind the hub at once, a controller and a synth
+                             (FM1B_USB_HOST_DEVS: felucca-bsp's FELUCCA_USB_HOST_DEVS; plat_usb_host_dev_* in plat.h)
+  usb_host_audio = true      with usb_host: a hosted device's audio in (a Digitone II's 48 kHz pair) played on the
+                             FM-1's output in place of its own (FM1B_USB_HOST_AUDIO: felucca-bsp's FELUCCA_USB_HOST_AUDIO)
   conf_gen = "x.py args"     a script of the app (cwd APP_DIR) whose output, fm1.toml lines (ble = false), replaces the
                              file's own before the build: a setting the app's configuration chooses
   app_end = 0xCE000          a bigger app slot (FM1B_APP_END; FM1B_APP_END=0x... in the environment for one build): the
@@ -2240,6 +2244,10 @@ def opt_flags():
         flags.append("-DFM1B_USB_DRIVE=1")
         if "-DFM1B_USB_HOST=1" not in flags:
             flags.append("-DFM1B_USB_HOST=1")
+    if CONF.get("usb_host") and int(CONF.get("usb_host_devs", 1)) == 2:
+        flags.append("-DFM1B_USB_HOST_DEVS=2")    # (two hosted devices at once: plat_usb_host_dev_*)
+    if CONF.get("usb_host") and CONF.get("usb_host_audio"):
+        flags.append("-DFM1B_USB_HOST_AUDIO=1")   # (a hosted device's audio in: felucca-bsp's chip/usb_host_audio.h)
     if cache_ram_ways():
         flags.append(f"-DFM1B_CACHE_RAM={cache_ram_ways()}")   # (the host and the web: plat_cache_ram's stand-in)
     ahead = int(CONF.get("sd_read_ahead", 0))
